@@ -1,5 +1,7 @@
 # Quick Expand Selection
 
+English | [简体中文](README.zh-CN.md)
+
 **Quick Expand Selection** brings IDE-style, Markdown-aware **Expand Selection** and **Shrink Selection** commands to Obsidian—so you can progressively grow or shrink text selections without reaching for the mouse.
 
 ![Quick Expand Selection demo](assets/demo.gif)
