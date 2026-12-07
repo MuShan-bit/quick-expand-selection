@@ -1185,3 +1185,222 @@ test("flushes inline code runs at list, blockquote, and setext/thematic-break bo
     "*em*"
   );
 });
+
+test("selects full emoji grapheme clusters without splitting surrogate pairs or ZWJ sequences", () => {
+  const text = "测试 🚀 表情和 👨‍👩‍👧‍👦 与 🇨🇳 以及 ❤️ 结尾";
+
+  const rocketOffset = text.indexOf("🚀");
+  const rocketFromStart = expandSelection(text, { anchor: rocketOffset, head: rocketOffset }, allRules);
+  assert.equal(selected(text, rocketFromStart), "🚀");
+  assert.equal(rocketFromStart.to - rocketFromStart.from, "🚀".length);
+
+  const rocketFromMiddle = expandSelection(
+    text,
+    { anchor: rocketOffset + 1, head: rocketOffset + 1 },
+    allRules
+  );
+  assert.equal(selected(text, rocketFromMiddle), "🚀");
+
+  const familyOffset = text.indexOf("👨‍👩‍👧‍👦");
+  const familyFromStart = expandSelection(text, { anchor: familyOffset, head: familyOffset }, allRules);
+  assert.equal(selected(text, familyFromStart), "👨‍👩‍👧‍👦");
+  const familyFromMiddle = expandSelection(
+    text,
+    { anchor: familyOffset + 5, head: familyOffset + 5 },
+    allRules
+  );
+  assert.equal(selected(text, familyFromMiddle), "👨‍👩‍👧‍👦");
+
+  const flagOffset = text.indexOf("🇨🇳");
+  const flagFromStart = expandSelection(text, { anchor: flagOffset, head: flagOffset }, allRules);
+  assert.equal(selected(text, flagFromStart), "🇨🇳");
+  const flagFromSecond = expandSelection(text, { anchor: flagOffset + 2, head: flagOffset + 2 }, allRules);
+  assert.equal(selected(text, flagFromSecond), "🇨🇳");
+
+  const heartOffset = text.indexOf("❤️");
+  const heartFromStart = expandSelection(text, { anchor: heartOffset, head: heartOffset }, allRules);
+  assert.equal(selected(text, heartFromStart), "❤️");
+
+  const trailingEmoji = "测试 🚀";
+  const atEnd = expandSelection(
+    trailingEmoji,
+    { anchor: trailingEmoji.length, head: trailingEmoji.length },
+    allRules
+  );
+  assert.equal(selected(trailingEmoji, atEnd), "🚀");
+
+  const adjacentHeart = "hello❤️world";
+  const hello = expandSelection(adjacentHeart, { anchor: 0, head: 0 }, allRules);
+  assert.equal(selected(adjacentHeart, hello), "hello");
+  const withHeart = expandSelection(adjacentHeart, { anchor: hello.from, head: hello.to }, allRules);
+  assert.equal(selected(adjacentHeart, withHeart), "hello❤️");
+
+  const paddedHeart = "!! hello❤️world !!!";
+  const world = at(paddedHeart, "world");
+  const withPunctuation = expandSelection(paddedHeart, world, allRules);
+  assert.deepEqual(withPunctuation, { from: paddedHeart.indexOf("❤️"), to: paddedHeart.length });
+  assert.equal(selected(paddedHeart, withPunctuation), "❤️world !!!");
+  const withoutPunctuation = expandSelection(paddedHeart, world, { ...allRules, punctuation: false });
+  assert.deepEqual(withoutPunctuation, { from: world.anchor, to: world.head + 1 });
+  assert.equal(selected(paddedHeart, withoutPunctuation), "world ");
+  const withoutPunctuationOrWhitespace = expandSelection(paddedHeart, world, {
+    ...allRules,
+    punctuation: false,
+    whitespace: false
+  });
+  assert.deepEqual(withoutPunctuationOrWhitespace, { from: 0, to: paddedHeart.length });
+  assert.equal(selected(paddedHeart, withoutPunctuationOrWhitespace), paddedHeart);
+});
+
+test("matches baseline EOF non-word behavior and CRLF consistency alongside EOF emojis", () => {
+  const lf = "abc\n";
+  assert.deepEqual(expandSelection(lf, { anchor: 3, head: 3 }, allRules), { from: 0, to: 3 });
+  assert.deepEqual(expandSelection(lf, { anchor: lf.length, head: lf.length }, allRules), {
+    from: 0,
+    to: lf.length
+  });
+
+  const bang = "hello!";
+  assert.deepEqual(expandSelection(bang, { anchor: 5, head: 5 }, allRules), { from: 0, to: 5 });
+  assert.deepEqual(expandSelection(bang, { anchor: bang.length, head: bang.length }, allRules), {
+    from: 0,
+    to: bang.length
+  });
+
+  const trailingSpace = "hello ";
+  assert.deepEqual(expandSelection(trailingSpace, { anchor: 5, head: 5 }, allRules), { from: 0, to: 5 });
+  assert.deepEqual(
+    expandSelection(trailingSpace, { anchor: trailingSpace.length, head: trailingSpace.length }, allRules),
+    { from: 0, to: trailingSpace.length }
+  );
+
+  const crlf = "abc\r\n";
+  assert.deepEqual(expandSelection(crlf, { anchor: 3, head: 3 }, allRules), { from: 0, to: 3 });
+  assert.deepEqual(expandSelection(crlf, { anchor: 4, head: 4 }, allRules), { from: 0, to: 4 });
+  assert.deepEqual(expandSelection(crlf, { anchor: crlf.length, head: crlf.length }, allRules), {
+    from: 0,
+    to: crlf.length
+  });
+
+  const spacedEmoji = "测试 🚀";
+  assert.equal(
+    selected(spacedEmoji, expandSelection(spacedEmoji, { anchor: spacedEmoji.length, head: spacedEmoji.length }, allRules)),
+    "🚀"
+  );
+
+  const adjacentEmoji = "测试🚀";
+  assert.equal(
+    selected(
+      adjacentEmoji,
+      expandSelection(adjacentEmoji, { anchor: adjacentEmoji.length, head: adjacentEmoji.length }, allRules)
+    ),
+    "🚀"
+  );
+
+  const trailingFamily = "测试👨‍👩‍👧‍👦";
+  assert.equal(
+    selected(
+      trailingFamily,
+      expandSelection(trailingFamily, { anchor: trailingFamily.length, head: trailingFamily.length }, allRules)
+    ),
+    "👨‍👩‍👧‍👦"
+  );
+});
+
+test("classifies keycap emoji as a non-word symbol boundary consistently with other emojis", () => {
+  const keycapText = "a1️⃣b";
+  const keycap = "1️⃣";
+  const a = expandSelection(keycapText, { anchor: 0, head: 0 }, allRules);
+  assert.equal(selected(keycapText, a), "a");
+  const withKeycap = expandSelection(keycapText, { anchor: a.from, head: a.to }, allRules);
+  assert.equal(selected(keycapText, withKeycap), `a${keycap}`);
+  const fullToken = expandSelection(keycapText, { anchor: withKeycap.from, head: withKeycap.to }, allRules);
+  assert.equal(selected(keycapText, fullToken), keycapText);
+
+  const insideKeycap = expandSelection(keycapText, { anchor: 2, head: 2 }, allRules);
+  assert.equal(selected(keycapText, insideKeycap), keycap);
+
+  const trailingKeycap = `a${keycap}`;
+  const atKeycapEnd = expandSelection(
+    trailingKeycap,
+    { anchor: trailingKeycap.length, head: trailingKeycap.length },
+    allRules
+  );
+  assert.equal(selected(trailingKeycap, atKeycapEnd), keycap);
+
+  const paddedKeycap = "!! a1️⃣b !!!";
+  const b = at(paddedKeycap, "b");
+  const withPunctuation = expandSelection(paddedKeycap, b, allRules);
+  assert.deepEqual(withPunctuation, { from: paddedKeycap.indexOf(keycap), to: paddedKeycap.length });
+  assert.equal(selected(paddedKeycap, withPunctuation), `${keycap}b !!!`);
+  const withoutPunctuation = expandSelection(paddedKeycap, b, { ...allRules, punctuation: false });
+  assert.deepEqual(withoutPunctuation, { from: b.anchor, to: b.head + 1 });
+  assert.equal(selected(paddedKeycap, withoutPunctuation), "b ");
+  const withoutPunctuationOrWhitespace = expandSelection(paddedKeycap, b, {
+    ...allRules,
+    punctuation: false,
+    whitespace: false
+  });
+  assert.deepEqual(withoutPunctuationOrWhitespace, { from: 0, to: paddedKeycap.length });
+  assert.equal(selected(paddedKeycap, withoutPunctuationOrWhitespace), paddedKeycap);
+});
+
+test("recognizes non-BMP CJK Extension B and mathematical letters as words", () => {
+  const sample = "测试 🚀 表情和 𠀀 生僻字";
+  const rareOffset = sample.indexOf("𠀀");
+  const rareFromStart = expandSelection(sample, { anchor: rareOffset, head: rareOffset }, allRules);
+  assert.equal(selected(sample, rareFromStart), "𠀀");
+
+  const rareFromAfter = expandSelection(
+    sample,
+    { anchor: rareOffset + "𠀀".length, head: rareOffset + "𠀀".length },
+    allRules
+  );
+  assert.equal(selected(sample, rareFromAfter), "𠀀");
+
+  const cjkRun = "测试𠀀生僻字";
+  const cjkOffset = cjkRun.indexOf("𠀀");
+  const cjkWord = expandSelection(cjkRun, { anchor: cjkOffset, head: cjkOffset }, allRules);
+  assert.equal(selected(cjkRun, cjkWord), "𠀀");
+  const fullCjkRun = expandSelection(cjkRun, { anchor: cjkWord.from, head: cjkWord.to }, allRules);
+  assert.equal(selected(cjkRun, fullCjkRun), "测试𠀀生僻字");
+
+  const mathText = "prefix 𝐀𝐁 suffix";
+  const mathOffset = mathText.indexOf("𝐀");
+  const mathWord = expandSelection(mathText, { anchor: mathOffset, head: mathOffset }, allRules);
+  assert.equal(selected(mathText, mathWord), "𝐀𝐁");
+
+  const singleMath = at(mathText, "𝐀");
+  const expandedMath = expandSelection(mathText, singleMath, { ...allRules, whitespace: false });
+  assert.equal(selected(mathText, expandedMath), "𝐀𝐁");
+
+  const mixedMath = "foo𝐀𝐁bar";
+  const mixedWord = expandSelection(mixedMath, { anchor: 0, head: 0 }, allRules);
+  assert.equal(selected(mixedMath, mixedWord), "foo𝐀𝐁bar");
+  const expandedMixedFromNonBmp = expandSelection(mixedMath, at(mixedMath, "𝐀"), allRules);
+  assert.equal(selected(mixedMath, expandedMixedFromNonBmp), "foo𝐀𝐁bar");
+});
+
+test("falls back to single code-point / surrogate-pair preservation when Intl.Segmenter is unavailable", () => {
+  // Without Intl.Segmenter, segmentation preserves single UTF-16 surrogate pairs
+  // rather than full multi-code-point grapheme clusters (ZWJ / flags / VS16).
+  const intlObject = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter = intlObject.Segmenter;
+  intlObject.Segmenter = undefined;
+  try {
+    const emojiText = "测试 🚀 𠀀 foo𝐀𝐁bar";
+    const rocketOffset = emojiText.indexOf("🚀");
+    const rocket = expandSelection(emojiText, { anchor: rocketOffset, head: rocketOffset }, allRules);
+    assert.equal(selected(emojiText, rocket), "🚀");
+
+    const rareOffset = emojiText.indexOf("𠀀");
+    const rare = expandSelection(emojiText, { anchor: rareOffset, head: rareOffset }, allRules);
+    assert.equal(selected(emojiText, rare), "𠀀");
+
+    const mathOffset = emojiText.indexOf("𝐀");
+    const math = expandSelection(emojiText, { anchor: mathOffset, head: mathOffset }, allRules);
+    assert.equal(selected(emojiText, math), "foo𝐀𝐁bar");
+  } finally {
+    intlObject.Segmenter = originalSegmenter;
+  }
+});

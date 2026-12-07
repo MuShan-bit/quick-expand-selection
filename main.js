@@ -13,7 +13,8 @@ const DEFAULT_RULES = {
 };
 const PUNCTUATION = /[\p{P}\p{S}]/u;
 const WHITESPACE = /\s/u;
-const WORD = /[\p{L}\p{M}\p{N}_]/u;
+const WORD_START = /^[\p{L}\p{M}\p{N}_]/u;
+const EMOJI_MARK = /[\uFE0F\u20E3]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const LIST_MARKER = /^(\s*)(?:(?:[-+*]|\d+[.)])\s+)/u;
 const INTERRUPTING_LIST_MARKER = /^\s*(?:[-+*]|1[.)])\s+\S/u;
@@ -31,11 +32,109 @@ const wordSegmenter = (() => {
         ? new intlWithSegmenter.Segmenter(undefined, { granularity: "word" })
         : null;
 })();
+let cachedGraphemeSegmenter = null;
+function getGraphemeSegmenter() {
+    const intlWithSegmenter = Intl;
+    if (typeof intlWithSegmenter.Segmenter !== "function")
+        return null;
+    if (!cachedGraphemeSegmenter) {
+        cachedGraphemeSegmenter = new intlWithSegmenter.Segmenter(undefined, { granularity: "grapheme" });
+    }
+    return cachedGraphemeSegmenter;
+}
+function isHighSurrogate(code) {
+    return code >= 0xd800 && code <= 0xdbff;
+}
+function isLowSurrogate(code) {
+    return code >= 0xdc00 && code <= 0xdfff;
+}
+function getCodePointAt(text, offset) {
+    if (offset < 0 || offset >= text.length)
+        return "";
+    const code = text.charCodeAt(offset);
+    if (isHighSurrogate(code) && offset + 1 < text.length && isLowSurrogate(text.charCodeAt(offset + 1))) {
+        return text.slice(offset, offset + 2);
+    }
+    return text[offset];
+}
+function getCodePointBefore(text, offset) {
+    if (offset <= 0 || offset > text.length)
+        return "";
+    const code = text.charCodeAt(offset - 1);
+    if (isLowSurrogate(code) && offset >= 2 && isHighSurrogate(text.charCodeAt(offset - 2))) {
+        return text.slice(offset - 2, offset);
+    }
+    return text[offset - 1];
+}
+function segmentGraphemesInSlice(text, sliceStart, sliceEnd) {
+    const segments = [];
+    if (sliceStart >= sliceEnd)
+        return segments;
+    const graphemeSegmenter = getGraphemeSegmenter();
+    if (graphemeSegmenter) {
+        const slice = text.slice(sliceStart, sliceEnd);
+        for (const item of graphemeSegmenter.segment(slice)) {
+            const from = sliceStart + item.index;
+            segments.push({
+                from,
+                to: from + item.segment.length,
+                segment: item.segment
+            });
+        }
+        return segments;
+    }
+    // Fallback when Intl.Segmenter is unavailable: preserves UTF-16 surrogate pairs
+    // (single code points); full multi-code-point cluster preservation (ZWJ / flags / VS16)
+    // relies on Intl.Segmenter.
+    let index = sliceStart;
+    while (index < sliceEnd) {
+        const codePoint = text.codePointAt(index);
+        const length = codePoint !== undefined && codePoint > 0xffff && index + 2 <= sliceEnd ? 2 : 1;
+        segments.push({
+            from: index,
+            to: index + length,
+            segment: text.slice(index, index + length)
+        });
+        index += length;
+    }
+    return segments;
+}
+function getLineGraphemes(text, offset, cache) {
+    if (text.length === 0)
+        return [];
+    const safeOffset = clamp(offset, 0, text.length - 1);
+    const start = lineStart(text, safeOffset);
+    const cached = cache?.get(start);
+    if (cached)
+        return cached;
+    const end = Math.min(text.length, lineEnd(text, safeOffset) + 1);
+    const graphemes = segmentGraphemesInSlice(text, start, end);
+    cache?.set(start, graphemes);
+    return graphemes;
+}
+function findGraphemeIndex(graphemes, offset) {
+    let low = 0;
+    let high = graphemes.length - 1;
+    while (low <= high) {
+        const mid = (low + high) >>> 1;
+        const item = graphemes[mid];
+        if (offset < item.from) {
+            high = mid - 1;
+        }
+        else if (offset >= item.to) {
+            low = mid + 1;
+        }
+        else {
+            return mid;
+        }
+    }
+    return -1;
+}
 function clamp(value, min, max) {
     return Math.min(Math.max(value, min), max);
 }
 function isPunctuationOrSymbol(character) {
-    return PUNCTUATION.test(character);
+    return PUNCTUATION.test(character) || EMOJI_MARK.test(character);
 }
 function isWhitespace(character) {
     return WHITESPACE.test(character);
@@ -44,7 +143,7 @@ function isInlineWhitespace(character) {
     return character === " " || character === "\t";
 }
 function isWord(character) {
-    return WORD.test(character);
+    return WORD_START.test(character) && !EMOJI_MARK.test(character);
 }
 function isAllowedBoundaryCharacter(character, rules) {
     if (isPunctuationOrSymbol(character))
@@ -181,7 +280,7 @@ function createDocumentContext(text) {
     const fences = parseFenceContexts(lines, text.length);
     const frontmatter = parseFrontmatter(lines, text.length);
     const inlineCodeSpans = parseDocumentInlineCodeSpans(text, lines, fences, frontmatter);
-    return { text, lines, fences, frontmatter, inlineCodeSpans };
+    return { text, lines, fences, frontmatter, inlineCodeSpans, lineGraphemes: new Map() };
 }
 function isLineInsideFrontmatter(frontmatter, lineIndex) {
     return frontmatter !== null && lineIndex <= frontmatter.endLine;
@@ -578,26 +677,33 @@ function headingHierarchyRanges(context, index) {
     }
     return ranges;
 }
-function expandWord(text, offset) {
-    if (offset >= text.length)
-        offset = text.length - 1;
-    if (offset < 0)
+function expandWord(text, offset, lineGraphemes) {
+    if (text.length === 0 || offset < 0)
         return null;
-    if (!isWord(text[offset]) && offset > 0 && isWord(text[offset - 1]))
-        offset -= 1;
-    let from = offset;
-    let to = offset;
-    const current = text[offset];
-    if (!current)
+    const clampedOffset = offset >= text.length ? text.length - 1 : offset;
+    const graphemes = getLineGraphemes(text, clampedOffset, lineGraphemes);
+    let index = findGraphemeIndex(graphemes, clampedOffset);
+    if (index === -1)
         return null;
-    if (isWord(current)) {
-        while (from > 0 && isWord(text[from - 1]))
-            from -= 1;
-        while (to < text.length && isWord(text[to]))
-            to += 1;
+    if (!isWord(graphemes[index].segment) &&
+        (clampedOffset === graphemes[index].from || graphemes[index].segment === "\r\n") &&
+        index > 0 &&
+        isWord(graphemes[index - 1].segment)) {
+        index -= 1;
+    }
+    const current = graphemes[index];
+    if (isWord(current.segment)) {
+        let fromIndex = index;
+        let toIndex = index;
+        while (fromIndex > 0 && isWord(graphemes[fromIndex - 1].segment))
+            fromIndex -= 1;
+        while (toIndex + 1 < graphemes.length && isWord(graphemes[toIndex + 1].segment))
+            toIndex += 1;
+        const from = graphemes[fromIndex].from;
+        const to = graphemes[toIndex].to;
         const run = text.slice(from, to);
         if (wordSegmenter && CJK.test(run)) {
-            const relativeOffset = offset - from;
+            const relativeOffset = current.from - from;
             for (const segment of wordSegmenter.segment(run)) {
                 const segStart = segment.index;
                 const segEnd = segStart + segment.segment.length;
@@ -611,63 +717,84 @@ function expandWord(text, offset) {
         }
         return { from, to };
     }
-    return { from, to: offset + 1 };
+    return { from: current.from, to: current.to };
 }
-function expandWordRun(text, range) {
+function expandRunByGrapheme(text, range, predicate, lineGraphemes) {
     const candidate = normalizeRange(range, text.length);
     if (candidate.from >= candidate.to)
         return null;
-    for (let index = candidate.from; index < candidate.to; index += 1) {
-        if (!isWord(text[index]))
+    if (candidate.to > lineEnd(text, candidate.from))
+        return null;
+    const graphemes = getLineGraphemes(text, candidate.from, lineGraphemes);
+    const startIndex = findGraphemeIndex(graphemes, candidate.from);
+    const endIndex = findGraphemeIndex(graphemes, candidate.to - 1);
+    if (startIndex === -1 || endIndex === -1)
+        return null;
+    for (let index = startIndex; index <= endIndex; index += 1) {
+        if (!predicate(graphemes[index].segment))
             return null;
     }
-    let from = candidate.from;
-    let to = candidate.to;
-    while (from > 0 && isWord(text[from - 1]))
-        from -= 1;
-    while (to < text.length && isWord(text[to]))
-        to += 1;
+    let fromIndex = startIndex;
+    let toIndex = endIndex;
+    while (fromIndex > 0 && predicate(graphemes[fromIndex - 1].segment))
+        fromIndex -= 1;
+    while (toIndex + 1 < graphemes.length && predicate(graphemes[toIndex + 1].segment))
+        toIndex += 1;
+    const from = graphemes[fromIndex].from;
+    const to = graphemes[toIndex].to;
     return from === candidate.from && to === candidate.to ? null : { from, to };
 }
-function expandBoundaryRun(text, range, rules) {
-    const candidate = normalizeRange(range, text.length);
-    if (candidate.from >= candidate.to)
-        return null;
-    for (let index = candidate.from; index < candidate.to; index += 1) {
-        if (!isAllowedBoundaryCharacter(text[index], rules))
-            return null;
+function expandEdgesByGrapheme(text, candidate, predicate, lineGraphemes) {
+    let from = candidate.from;
+    let to = candidate.to;
+    const leftGraphemes = getLineGraphemes(text, candidate.from, lineGraphemes);
+    if (from > 0 && leftGraphemes.length > 0) {
+        let leftIndex = findGraphemeIndex(leftGraphemes, from);
+        if (leftIndex !== -1) {
+            if (leftGraphemes[leftIndex].from < from && predicate(leftGraphemes[leftIndex].segment)) {
+                from = leftGraphemes[leftIndex].from;
+            }
+            if (leftGraphemes[leftIndex].from === from) {
+                while (leftIndex > 0 && predicate(leftGraphemes[leftIndex - 1].segment)) {
+                    leftIndex -= 1;
+                    from = leftGraphemes[leftIndex].from;
+                }
+            }
+        }
     }
-    let from = candidate.from;
-    let to = candidate.to;
-    while (from > 0 && isAllowedBoundaryCharacter(text[from - 1], rules))
-        from -= 1;
-    while (to < text.length && isAllowedBoundaryCharacter(text[to], rules))
-        to += 1;
-    return from === candidate.from && to === candidate.to ? null : { from, to };
+    if (to < text.length) {
+        const canReuseLeft = leftGraphemes.length > 0 &&
+            to >= leftGraphemes[0].from &&
+            to < leftGraphemes[leftGraphemes.length - 1].to;
+        const rightGraphemes = canReuseLeft ? leftGraphemes : getLineGraphemes(text, to, lineGraphemes);
+        let rightIndex = findGraphemeIndex(rightGraphemes, to);
+        while (rightIndex !== -1 &&
+            rightIndex < rightGraphemes.length &&
+            predicate(rightGraphemes[rightIndex].segment)) {
+            to = rightGraphemes[rightIndex].to;
+            rightIndex += 1;
+        }
+    }
+    return { from, to };
 }
-function expandAdjacentBoundaries(text, range, rules) {
+function expandWordRun(text, range, lineGraphemes) {
+    return expandRunByGrapheme(text, range, isWord, lineGraphemes);
+}
+function expandBoundaryRun(text, range, rules, lineGraphemes) {
+    return expandRunByGrapheme(text, range, (grapheme) => isAllowedBoundaryCharacter(grapheme, rules), lineGraphemes);
+}
+function expandAdjacentBoundaries(text, range, rules, lineGraphemes) {
     const candidate = normalizeRange(range, text.length);
     if (candidate.from >= candidate.to)
         return null;
-    let from = candidate.from;
-    let to = candidate.to;
-    while (from > 0 && isAllowedBoundaryCharacter(text[from - 1], rules))
-        from -= 1;
-    while (to < text.length && isAllowedBoundaryCharacter(text[to], rules))
-        to += 1;
-    return from === candidate.from && to === candidate.to ? null : { from, to };
+    const expanded = expandEdgesByGrapheme(text, candidate, (grapheme) => isAllowedBoundaryCharacter(grapheme, rules), lineGraphemes);
+    return expanded.from === candidate.from && expanded.to === candidate.to ? null : expanded;
 }
-function expandToken(text, range, rules) {
+function expandToken(text, range, rules, lineGraphemes) {
     const candidate = trimOuterWhitespace(text, range);
     if (candidate.from >= candidate.to)
         return null;
-    let from = candidate.from;
-    let to = candidate.to;
-    while (from > 0 && !isWhitespace(text[from - 1]) && (rules.punctuation || !isPunctuationOrSymbol(text[from - 1])))
-        from -= 1;
-    while (to < text.length && !isWhitespace(text[to]) && (rules.punctuation || !isPunctuationOrSymbol(text[to])))
-        to += 1;
-    return { from, to };
+    return expandEdgesByGrapheme(text, candidate, (grapheme) => !isWhitespace(grapheme) && (rules.punctuation || !isPunctuationOrSymbol(grapheme)), lineGraphemes);
 }
 function isParagraphBoundaryLine(context, lineIndex) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
@@ -874,8 +1001,8 @@ function addInlineMarkdownDelimiterRanges(text, scope, range, skippedSpans = [],
                 if (ch === "_" &&
                     pos > startIdx &&
                     pos + len < lineAbsEnd &&
-                    isWord(text[pos - 1]) &&
-                    isWord(text[pos + len])) {
+                    isWord(getCodePointBefore(text, pos)) &&
+                    isWord(getCodePointAt(text, pos + len))) {
                     continue;
                 }
                 if (open === -1) {
@@ -913,8 +1040,8 @@ function addInlineMarkdownDelimiterRanges(text, scope, range, skippedSpans = [],
                 if (quote === "'" &&
                     pos > startIdx &&
                     pos + 1 < lineAbsEnd &&
-                    isWord(text[pos - 1]) &&
-                    isWord(text[pos + 1])) {
+                    isWord(getCodePointBefore(text, pos)) &&
+                    isWord(getCodePointAt(text, pos + 1))) {
                     continue;
                 }
                 if (open === -1) {
@@ -1378,7 +1505,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     const isOnHeadingLine = rules.heading && headingLevelAt(context, lineIndex) !== null;
     const headingRanges = rules.heading ? headingHierarchyRanges(context, lineIndex) : [];
     if (current.from === current.to)
-        candidates.push(expandWord(text, cursor));
+        candidates.push(expandWord(text, cursor, context.lineGraphemes));
     if (fenceContext) {
         const codeScope = fenceContext.contentRange ?? fenceContext.range;
         const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
@@ -1418,7 +1545,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
             };
             if (rangeContains(itemContentScope, current)) {
                 candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
-                candidates.push(expandWordRun(text, current));
+                candidates.push(expandWordRun(text, current, context.lineGraphemes));
             }
         }
         candidates.push(...getListExpansionRanges(context, current));
@@ -1427,7 +1554,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
         if (current.from !== current.to) {
             const headingLineScope = { from: currentLine.start, to: currentLine.end };
             candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
-            candidates.push(expandWordRun(text, current));
+            candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
         candidates.push({ from: currentLine.start, to: currentLine.end });
     }
@@ -1435,10 +1562,10 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
         if (current.from !== current.to) {
             const paragraphScope = expandParagraph(context, current) ?? { from: 0, to: text.length };
             candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
-            candidates.push(expandAdjacentBoundaries(text, current, rules));
-            candidates.push(expandBoundaryRun(text, current, rules));
-            candidates.push(expandWordRun(text, current));
-            candidates.push(expandToken(text, current, rules));
+            candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
+            candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
+            candidates.push(expandWordRun(text, current, context.lineGraphemes));
+            candidates.push(expandToken(text, current, rules, context.lineGraphemes));
         }
         if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
