@@ -20,8 +20,7 @@ const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
 const FRONTMATTER_OPEN = /^---\s*$/u;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
-const LATEX_BLOCK_START = /^\s*\\(?:begin\{([^}]+)\}|\[)/u;
-const LATEX_BLOCK_END = /^\s*\\(?:end\{([^}]+)\}|\])/u;
+const LATEX_ENV_TOKEN = /\\(?:begin\{([^}\r\n]+)\}|end\{([^}\r\n]+)\}|\[|\])/gu;
 const wordSegmenter = (() => {
     const intlWithSegmenter = Intl;
     return typeof intlWithSegmenter.Segmenter === "function"
@@ -174,7 +173,42 @@ function isLineInsideFence(fences, lineIndex) {
 function rangeOverlapsFence(fences, range) {
     return fences.some((fence) => range.from < fence.range.to && range.to > fence.range.from);
 }
-function parseLatexRanges(context) {
+function getLatexInnerRange(text, openEnd, closeStart) {
+    if (openEnd >= closeStart)
+        return null;
+    let from = openEnd;
+    let to = closeStart;
+    const leadingNewline = text.slice(from, to).match(/^[ \t]*\r?\n/u);
+    if (leadingNewline) {
+        from += leadingNewline[0].length;
+    }
+    else {
+        while (from < to && isInlineWhitespace(text[from] ?? ""))
+            from += 1;
+    }
+    const trailingNewline = text.slice(from, to).match(/\r?\n[ \t]*$/u);
+    if (trailingNewline) {
+        to -= trailingNewline[0].length;
+    }
+    else {
+        while (to > from && isInlineWhitespace(text[to - 1] ?? ""))
+            to -= 1;
+    }
+    if (from >= to || /^\s*$/u.test(text.slice(from, to)))
+        return null;
+    return { from, to };
+}
+function pushLatexPair(ranges, text, openStart, openEnd, closeStart, closeEnd, target) {
+    const inner = getLatexInnerRange(text, openEnd, closeStart);
+    if (inner) {
+        pushPairWithInner(ranges, openStart, inner.from, inner.to, closeEnd, target);
+        return;
+    }
+    const outer = { from: openStart, to: closeEnd };
+    if (rangeContains(outer, target))
+        ranges.push(outer);
+}
+function parseLatexRanges(context, target) {
     const { text, lines, fences } = context;
     const ranges = [];
     const stack = [];
@@ -182,36 +216,59 @@ function parseLatexRanges(context) {
         if (isLineInsideFence(fences, index))
             continue;
         const line = lines[index];
-        const startMatch = line.text.match(LATEX_BLOCK_START);
-        if (startMatch) {
-            stack.push({ start: line.start, environment: startMatch[1] ?? null });
-            continue;
-        }
-        const endMatch = line.text.match(LATEX_BLOCK_END);
-        if (endMatch && stack.length > 0) {
-            const opening = stack.pop();
-            if (opening && (!opening.environment || !endMatch[1] || opening.environment === endMatch[1])) {
-                ranges.push({ from: opening.start, to: line.end });
+        for (const tokenMatch of line.text.matchAll(LATEX_ENV_TOKEN)) {
+            const tokenStart = line.start + (tokenMatch.index ?? 0);
+            if (isEscaped(text, tokenStart))
+                continue;
+            const tokenEnd = tokenStart + tokenMatch[0].length;
+            const beginEnv = tokenMatch[1];
+            const endEnv = tokenMatch[2];
+            if (beginEnv !== undefined || tokenMatch[0] === "\\[") {
+                stack.push({
+                    openStart: tokenStart,
+                    openEnd: tokenEnd,
+                    environment: beginEnv ?? null
+                });
+                continue;
+            }
+            const targetEnvironment = endEnv ?? null;
+            for (let stackIndex = stack.length - 1; stackIndex >= 0; stackIndex -= 1) {
+                if (stack[stackIndex].environment !== targetEnvironment)
+                    continue;
+                const opening = stack[stackIndex];
+                stack.length = stackIndex;
+                const outer = { from: opening.openStart, to: tokenEnd };
+                if (!rangeOverlapsFence(fences, outer)) {
+                    pushLatexPair(ranges, text, opening.openStart, opening.openEnd, tokenStart, tokenEnd, target);
+                }
+                break;
             }
         }
     }
     while (stack.length > 0) {
         const opening = stack.pop();
-        if (opening)
-            ranges.push({ from: opening.start, to: text.length });
+        if (!opening)
+            continue;
+        const outer = { from: opening.openStart, to: text.length };
+        if (!rangeOverlapsFence(fences, outer)) {
+            pushLatexPair(ranges, text, opening.openStart, opening.openEnd, text.length, text.length, target);
+        }
     }
-    const inlinePattern = /\$\$[\s\S]*?\$\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
+    const inlinePattern = /(?<![\\$])\$\$(?:[^\\$]|\\[\s\S]|\$(?!\$))*?\$\$(?!\$)|(?<!\\)\\\((?:[^\\]|\\[^)])*?\\\)|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
     for (const match of text.matchAll(inlinePattern)) {
+        const matched = match[0];
         const from = match.index ?? 0;
-        const candidate = { from, to: from + match[0].length };
+        const to = from + matched.length;
+        const candidate = { from, to };
         if (rangeOverlapsFence(fences, candidate))
             continue;
-        ranges.push(candidate);
+        const delimiterLength = matched.startsWith("$$") || matched.startsWith("\\(") ? 2 : 1;
+        pushLatexPair(ranges, text, from, from + delimiterLength, to - delimiterLength, to, target);
     }
-    return ranges.sort((left, right) => left.to - left.from - (right.to - right.from) || right.from - left.from);
+    return sortRangesInnermostFirst(ranges);
 }
 function findContainingLatexRanges(context, range) {
-    return parseLatexRanges(context).filter((candidate) => rangeContains(candidate, range));
+    return parseLatexRanges(context, range);
 }
 function findContainingFenceContext(context, range) {
     return context.fences.find((fence) => rangeContains(fence.range, range)) ?? null;
@@ -771,8 +828,10 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     }
     else if (latexRanges.length > 0) {
         const latexScope = latexRanges[latexRanges.length - 1];
-        candidates.push(...addSurroundingPairRanges(text, current, false, latexScope));
-        candidates.push(...latexRanges);
+        candidates.push(...sortRangesInnermostFirst([
+            ...addSurroundingPairRanges(text, current, false, latexScope),
+            ...latexRanges
+        ]));
         if (listInfo) {
             candidates.push(...getListExpansionRanges(context, current));
         }
