@@ -146,6 +146,7 @@ interface FenceContext {
   contentRange: TextRange | null;
   startLine: number;
   endLine: number;
+  language: string;
 }
 
 interface FrontmatterContext {
@@ -176,12 +177,21 @@ function parseFrontmatter(lines: LineInfo[], textLength: number): FrontmatterCon
   return null;
 }
 
+function parseFenceLanguage(infoString: string): string {
+  const trimmed = infoString.trim();
+  if (!trimmed) return "";
+  const match = trimmed.match(/^[^\s,{:]+/u);
+  if (!match) return "";
+  return match[0].toLowerCase().replace(/^(?:language-|lang-)/u, "");
+}
+
 function parseFenceContexts(lines: LineInfo[], textLength: number): FenceContext[] {
   const contexts: FenceContext[] = [];
   let openStart: number | null = null;
   let openLine = -1;
   let fenceCharacter = "";
   let fenceLength = 0;
+  let fenceLanguage = "";
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
@@ -195,6 +205,7 @@ function parseFenceContexts(lines: LineInfo[], textLength: number): FenceContext
       openLine = index;
       fenceCharacter = marker[0];
       fenceLength = marker.length;
+      fenceLanguage = parseFenceLanguage(infoString);
       continue;
     }
 
@@ -210,12 +221,14 @@ function parseFenceContexts(lines: LineInfo[], textLength: number): FenceContext
         range: { from: openStart, to: line.end },
         contentRange,
         startLine: openLine,
-        endLine: index
+        endLine: index,
+        language: fenceLanguage
       });
       openStart = null;
       openLine = -1;
       fenceCharacter = "";
       fenceLength = 0;
+      fenceLanguage = "";
     }
   }
 
@@ -228,7 +241,8 @@ function parseFenceContexts(lines: LineInfo[], textLength: number): FenceContext
       range: { from: openStart, to: textLength },
       contentRange,
       startLine: openLine,
-      endLine: Math.max(openLine, lines.length - 1)
+      endLine: Math.max(openLine, lines.length - 1),
+      language: fenceLanguage
     });
   }
   return contexts;
@@ -785,22 +799,267 @@ function addSurroundingPairRanges(
   return sortRangesInnermostFirst(ranges);
 }
 
+const SLASH_LINE_COMMENT_LANGUAGES = new Set([
+  "js",
+  "javascript",
+  "mjs",
+  "cjs",
+  "ts",
+  "typescript",
+  "mts",
+  "cts",
+  "jsx",
+  "tsx",
+  "c",
+  "h",
+  "cpp",
+  "c++",
+  "cc",
+  "cxx",
+  "hpp",
+  "hh",
+  "hxx",
+  "cs",
+  "csharp",
+  "c#",
+  "java",
+  "kt",
+  "kotlin",
+  "kts",
+  "scala",
+  "groovy",
+  "dart",
+  "go",
+  "golang",
+  "rs",
+  "rust",
+  "swift",
+  "objc",
+  "objective-c",
+  "obj-c",
+  "mm",
+  "php",
+  "zig",
+  "v",
+  "d",
+  "odin",
+  "sol",
+  "solidity",
+  "proto",
+  "protobuf",
+  "glsl",
+  "hlsl",
+  "wgsl",
+  "scss",
+  "sass",
+  "less",
+  "stylus",
+  "jsonc",
+  "json5",
+  "fs",
+  "fsharp",
+  "f#"
+]);
+
+const BLOCK_COMMENT_EXTRA_LANGUAGES = new Set([
+  "css",
+  "sql",
+  "mysql",
+  "postgresql",
+  "postgres",
+  "psql",
+  "sqlite",
+  "tsql",
+  "plsql",
+  "mariadb",
+  "bigquery",
+  "snowflake",
+  "duckdb"
+]);
+
+const HASH_COMMENT_LANGUAGES = new Set([
+  "py",
+  "python",
+  "python3",
+  "py3",
+  "sh",
+  "bash",
+  "zsh",
+  "shell",
+  "fish",
+  "ksh",
+  "dash",
+  "ash",
+  "console",
+  "shellsession",
+  "rb",
+  "ruby",
+  "yml",
+  "yaml",
+  "toml",
+  "pl",
+  "perl",
+  "r",
+  "dockerfile",
+  "docker",
+  "makefile",
+  "make",
+  "mk",
+  "cmake",
+  "ini",
+  "cfg",
+  "conf",
+  "dotenv",
+  "env",
+  "properties",
+  "graphql",
+  "gql",
+  "ex",
+  "exs",
+  "elixir",
+  "nim",
+  "cr",
+  "crystal",
+  "ps1",
+  "powershell",
+  "pwsh",
+  "awk",
+  "sed",
+  "tcl",
+  "hcl",
+  "tf",
+  "terraform",
+  "nix",
+  "php",
+  "jl",
+  "julia",
+  "coffee",
+  "coffeescript",
+  "nginx",
+  "apache",
+  "gitignore",
+  "editorconfig"
+]);
+
+const DASH_COMMENT_LANGUAGES = new Set([
+  "sql",
+  "mysql",
+  "postgresql",
+  "postgres",
+  "psql",
+  "sqlite",
+  "tsql",
+  "plsql",
+  "mariadb",
+  "bigquery",
+  "snowflake",
+  "duckdb",
+  "lua",
+  "luau",
+  "hs",
+  "haskell",
+  "elm",
+  "purs",
+  "purescript",
+  "ada",
+  "vhdl",
+  "applescript"
+]);
+
+const MULTILINE_BACKTICK_LANGUAGES = new Set([
+  "js",
+  "javascript",
+  "mjs",
+  "cjs",
+  "ts",
+  "typescript",
+  "mts",
+  "cts",
+  "jsx",
+  "tsx",
+  "go",
+  "golang"
+]);
+
+const RAW_BACKTICK_LANGUAGES = new Set(["go", "golang"]);
+
+interface CodeLanguageSyntax {
+  slashLineComment: boolean;
+  blockComment: boolean;
+  hashLineComment: boolean;
+  leadingHashLineComment: boolean;
+  dashLineComment: boolean;
+  multilineBacktick: boolean;
+  allowBacktickEscape: boolean;
+}
+
+function getCodeLanguageSyntax(language: string): CodeLanguageSyntax {
+  const normalized = language.trim().toLowerCase();
+  const isEmpty = normalized === "";
+  const slashLineComment = isEmpty || SLASH_LINE_COMMENT_LANGUAGES.has(normalized);
+  return {
+    slashLineComment,
+    blockComment: slashLineComment || BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized),
+    hashLineComment: HASH_COMMENT_LANGUAGES.has(normalized),
+    leadingHashLineComment: isEmpty,
+    dashLineComment: DASH_COMMENT_LANGUAGES.has(normalized),
+    multilineBacktick: MULTILINE_BACKTICK_LANGUAGES.has(normalized),
+    allowBacktickEscape: !RAW_BACKTICK_LANGUAGES.has(normalized)
+  };
+}
+
+function isLeadingHashComment(text: string, index: number, scopeFrom: number, scopeTo: number): boolean {
+  for (let cursor = index - 1; cursor >= scopeFrom; cursor -= 1) {
+    const previous = text[cursor];
+    if (previous === "\n") break;
+    if (!isInlineWhitespace(previous)) return false;
+  }
+  if (index + 1 >= scopeTo) return true;
+  const next = text[index + 1];
+  return next === "\n" || isInlineWhitespace(next);
+}
+
+function skipToLineEnd(text: string, from: number, scopeTo: number): number {
+  const newlineIndex = text.indexOf("\n", from);
+  return newlineIndex === -1 || newlineIndex >= scopeTo ? scopeTo : newlineIndex;
+}
+
+function findClosingBacktick(
+  text: string,
+  from: number,
+  limit: number,
+  allowEscape: boolean
+): number {
+  for (let index = from; index < limit; index += 1) {
+    if (text[index] !== "`") continue;
+    if (allowEscape && isEscaped(text, index)) continue;
+    if (index + 2 < limit && text[index + 1] === "`" && text[index + 2] === "`") {
+      while (index + 1 < limit && text[index + 1] === "`") index += 1;
+      continue;
+    }
+    return index;
+  }
+  return -1;
+}
+
 function addCodePairRanges(
   text: string,
   range: TextRange,
-  scope: TextRange = { from: 0, to: text.length }
+  scope: TextRange = { from: 0, to: text.length },
+  language = ""
 ): TextRange[] {
   const ranges: TextRange[] = [];
   const bracketStack: Array<{ opening: string; index: number }> = [];
   const codeClosingToOpening: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
-  let activeQuote: string | null = null;
+  const syntax = getCodeLanguageSyntax(language);
+  let activeQuote: "\"" | "'" | null = null;
   let quoteStart = -1;
 
   for (let index = scope.from; index < scope.to; index += 1) {
     const character = text[index];
 
     if (activeQuote !== null) {
-      if (character === "\n" && activeQuote !== "`") {
+      if (character === "\n") {
         activeQuote = null;
         quoteStart = -1;
         continue;
@@ -815,12 +1074,56 @@ function addCodePairRanges(
 
     if (isEscaped(text, index)) continue;
 
-    if (character === "`" && text[index + 1] === "`" && text[index + 2] === "`") {
+    if (syntax.slashLineComment && character === "/" && index + 1 < scope.to && text[index + 1] === "/") {
+      index = skipToLineEnd(text, index + 2, scope.to);
+      continue;
+    }
+
+    if (syntax.blockComment && character === "/" && index + 1 < scope.to && text[index + 1] === "*") {
+      const closeComment = text.indexOf("*/", index + 2);
+      if (closeComment !== -1 && closeComment + 2 <= scope.to) {
+        index = closeComment + 1;
+        continue;
+      }
+    }
+
+    if (
+      character === "#" &&
+      (syntax.hashLineComment ||
+        (syntax.leadingHashLineComment && isLeadingHashComment(text, index, scope.from, scope.to)))
+    ) {
+      index = skipToLineEnd(text, index + 1, scope.to);
+      continue;
+    }
+
+    if (syntax.dashLineComment && character === "-" && index + 1 < scope.to && text[index + 1] === "-") {
+      index = skipToLineEnd(text, index + 2, scope.to);
+      continue;
+    }
+
+    if (character === "`" && index + 2 < scope.to && text[index + 1] === "`" && text[index + 2] === "`") {
       while (index + 1 < scope.to && text[index + 1] === "`") index += 1;
       continue;
     }
 
-    if (character === "\"" || character === "'" || character === "`") {
+    if (character === "`") {
+      const searchLimit = syntax.multilineBacktick
+        ? scope.to
+        : Math.min(scope.to, lineEnd(text, index));
+      const closeBacktick = findClosingBacktick(
+        text,
+        index + 1,
+        searchLimit,
+        syntax.allowBacktickEscape
+      );
+      if (closeBacktick !== -1) {
+        pushPairWithInner(ranges, index, index + 1, closeBacktick, closeBacktick + 1, range);
+        index = closeBacktick;
+      }
+      continue;
+    }
+
+    if (character === "\"" || character === "'") {
       activeQuote = character;
       quoteStart = index;
       continue;
@@ -881,7 +1184,7 @@ export function expandSelection(
 
   if (fenceContext) {
     const codeScope = fenceContext.contentRange ?? fenceContext.range;
-    const codePairs = addCodePairRanges(text, current, codeScope);
+    const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
     const codeLine = getCodeLineRange(text, current);
     const inlinePairs = codeLine
       ? codePairs.filter((pair) => rangeContains(codeLine, pair))

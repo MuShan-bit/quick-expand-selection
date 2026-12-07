@@ -222,6 +222,111 @@ test("handles apostrophes inside double-quoted strings in code blocks", () => {
   assert.equal(selected(text, quoted), "'hello'");
 });
 
+test("skips Python hash comments with apostrophes and brackets when scanning code pairs", () => {
+  const text = "```python\n# don't break parsing\nmsg = 'hello'\nval = fn(arg) # unmatched (\nnext_val = other(item)\n```";
+  const hello = at(text, "hello");
+  const quoted = expandSelection(text, hello, allRules);
+  assert.equal(selected(text, quoted), "'hello'");
+
+  const item = at(text, "item");
+  const pair = expandSelection(text, item, allRules);
+  assert.equal(selected(text, pair), "(item)");
+});
+
+test("skips TypeScript line and block comments with unmatched brackets and backticks", () => {
+  const lineComment = "```ts\n// open paren ( in comment\nconst value = fn(arg);\n```";
+  const argInLineComment = at(lineComment, "arg");
+  const pairAfterLineComment = expandSelection(lineComment, argInLineComment, allRules);
+  assert.equal(selected(lineComment, pairAfterLineComment), "(arg)");
+
+  const blockComment = "```ts\n/* ( */\n/*\n * don't break (\n */\nconst value = fn(arg);\n```";
+  const argInBlockComment = at(blockComment, "arg");
+  const pairAfterBlockComment = expandSelection(blockComment, argInBlockComment, allRules);
+  assert.equal(selected(blockComment, pairAfterBlockComment), "(arg)");
+
+  const backtickComment = "```ts\n// use `foo for something\nconst value = fn(arg);\n```";
+  const argInBacktickComment = at(backtickComment, "arg");
+  const pairAfterBacktickComment = expandSelection(backtickComment, argInBacktickComment, allRules);
+  assert.equal(selected(backtickComment, pairAfterBacktickComment), "(arg)");
+});
+
+test("skips SQL dash and block comments when scanning code pairs", () => {
+  const text = "```sql\n-- don't break (\n/* also ( */\nSELECT fn(arg) FROM users;\n```";
+  const arg = at(text, "arg");
+  const pair = expandSelection(text, arg, allRules);
+  assert.equal(selected(text, pair), "(arg)");
+});
+
+test("does not let unclosed backticks swallow subsequent lines across languages", () => {
+  const tsText = "```ts\nconst broken = `oops\nconst value = fn(arg);\n```";
+  const tsArg = at(tsText, "arg");
+  assert.equal(selected(tsText, expandSelection(tsText, tsArg, allRules)), "(arg)");
+
+  const pyText = "```python\nx = `first\nmsg = fn(arg)\ny = `second\n```";
+  const pyArg = at(pyText, "arg");
+  assert.equal(selected(pyText, expandSelection(pyText, pyArg, allRules)), "(arg)");
+
+  const sqlText = "```sql\nSELECT `oops\nSELECT fn(arg) FROM `users`;\n```";
+  const sqlArg = at(sqlText, "arg");
+  assert.equal(selected(sqlText, expandSelection(sqlText, sqlArg, allRules)), "(arg)");
+  const sqlUsers = at(sqlText, "users");
+  assert.equal(selected(sqlText, expandSelection(sqlText, sqlUsers, allRules)), "`users`");
+
+  const bashText = "```bash\necho `first\nres=(one two)\necho `second\n```";
+  const bashOne = at(bashText, "one");
+  const bashInner = expandSelection(bashText, bashOne, allRules);
+  const bashOuter = expandSelection(bashText, { anchor: bashInner.from, head: bashInner.to }, allRules);
+  assert.equal(selected(bashText, bashInner), "one two");
+  assert.equal(selected(bashText, bashOuter), "(one two)");
+});
+
+test("expands valid multi-line template literals in TypeScript", () => {
+  const text = "```ts\nconst msg = `\n  hello world\n`;\nconst value = fn(arg);\n```";
+  const hello = at(text, "hello");
+  const line = expandSelection(text, hello, allRules);
+  const inner = expandSelection(text, { anchor: line.from, head: line.to }, allRules);
+  const outer = expandSelection(text, { anchor: inner.from, head: inner.to }, allRules);
+  assert.equal(selected(text, line), "  hello world");
+  assert.equal(selected(text, inner), "\n  hello world\n");
+  assert.equal(selected(text, outer), "`\n  hello world\n`");
+
+  const arg = at(text, "arg");
+  assert.equal(selected(text, expandSelection(text, arg, allRules)), "(arg)");
+});
+
+test("avoids false-positive comment skipping based on language syntax and strings", () => {
+  const cppText = "```cpp\n#define CALL(x) fn(arg)\n```";
+  assert.equal(selected(cppText, expandSelection(cppText, at(cppText, "arg"), allRules)), "(arg)");
+
+  const tsPrivate = "```ts\nconst value = obj.#fn(arg);\n```";
+  assert.equal(selected(tsPrivate, expandSelection(tsPrivate, at(tsPrivate, "arg"), allRules)), "(arg)");
+
+  const cssText = "```css\n.box { color: #fff; background: rgb(arg); }\n```";
+  assert.equal(selected(cssText, expandSelection(cssText, at(cssText, "arg"), allRules)), "(arg)");
+
+  const pyFloorDiv = "```python\nvalue = fn(a // b)\n```";
+  const pyInner = expandSelection(pyFloorDiv, at(pyFloorDiv, "b"), allRules);
+  assert.equal(selected(pyFloorDiv, pyInner), "a // b");
+  assert.equal(
+    selected(pyFloorDiv, expandSelection(pyFloorDiv, { anchor: pyInner.from, head: pyInner.to }, allRules)),
+    "(a // b)"
+  );
+
+  const tsDecrement = "```ts\nconst value = fn(count--);\n```";
+  const decInner = expandSelection(tsDecrement, at(tsDecrement, "count"), allRules);
+  assert.equal(selected(tsDecrement, decInner), "count--");
+  assert.equal(
+    selected(tsDecrement, expandSelection(tsDecrement, { anchor: decInner.from, head: decInner.to }, allRules)),
+    "(count--)"
+  );
+
+  const urlInString = "```ts\nconst url = \"https://example.com\"; const value = fn(arg);\n```";
+  assert.equal(selected(urlInString, expandSelection(urlInString, at(urlInString, "arg"), allRules)), "(arg)");
+
+  const unlabeled = "```\n// don't break (\n# also don't break (\nconst value = fn(arg);\n```";
+  assert.equal(selected(unlabeled, expandSelection(unlabeled, at(unlabeled, "arg"), allRules)), "(arg)");
+});
+
 test("expands prose under headings through pair, line, paragraph, then section", () => {
   const text = "# Title\n\n这是正文里的 (target) 单词。\n第二行内容。\n\n另一段。\n\n# Next";
   const cursorOffset = text.indexOf("target");
