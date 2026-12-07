@@ -131,6 +131,9 @@ function segmentGraphemesInSlice(text: string, sliceStart: number, sliceEnd: num
     return segments;
   }
 
+  // Fallback when Intl.Segmenter is unavailable: preserves UTF-16 surrogate pairs
+  // (single code points); full multi-code-point cluster preservation (ZWJ / flags / VS16)
+  // relies on Intl.Segmenter.
   let index = sliceStart;
   while (index < sliceEnd) {
     const codePoint = text.codePointAt(index);
@@ -145,12 +148,20 @@ function segmentGraphemesInSlice(text: string, sliceStart: number, sliceEnd: num
   return segments;
 }
 
-function getLineGraphemes(text: string, offset: number): GraphemeRange[] {
+function getLineGraphemes(
+  text: string,
+  offset: number,
+  cache?: Map<number, GraphemeRange[]>
+): GraphemeRange[] {
   if (text.length === 0) return [];
   const safeOffset = clamp(offset, 0, text.length - 1);
   const start = lineStart(text, safeOffset);
+  const cached = cache?.get(start);
+  if (cached) return cached;
   const end = Math.min(text.length, lineEnd(text, safeOffset) + 1);
-  return segmentGraphemesInSlice(text, start, end);
+  const graphemes = segmentGraphemesInSlice(text, start, end);
+  cache?.set(start, graphemes);
+  return graphemes;
 }
 
 function findGraphemeIndex(graphemes: GraphemeRange[], offset: number): number {
@@ -175,7 +186,7 @@ function clamp(value: number, min: number, max: number): number {
 }
 
 function isPunctuationOrSymbol(character: string): boolean {
-  return PUNCTUATION.test(character);
+  return PUNCTUATION.test(character) || EMOJI_MARK.test(character);
 }
 
 function isWhitespace(character: string): boolean {
@@ -262,6 +273,7 @@ interface DocumentContext {
   lines: LineInfo[];
   fences: FenceContext[];
   frontmatter: FrontmatterContext | null;
+  lineGraphemes: Map<number, GraphemeRange[]>;
 }
 
 function parseFrontmatter(lines: LineInfo[], textLength: number): FrontmatterContext | null {
@@ -341,7 +353,7 @@ function createDocumentContext(text: string): DocumentContext {
   const lines = getLines(text);
   const fences = parseFenceContexts(lines, text.length);
   const frontmatter = parseFrontmatter(lines, text.length);
-  return { text, lines, fences, frontmatter };
+  return { text, lines, fences, frontmatter, lineGraphemes: new Map() };
 }
 
 function isLineInsideFrontmatter(frontmatter: FrontmatterContext | null, lineIndex: number): boolean {
@@ -505,16 +517,20 @@ function headingHierarchyRanges(context: DocumentContext, index: number): TextRa
   return ranges;
 }
 
-function expandWord(text: string, offset: number): TextRange | null {
+function expandWord(
+  text: string,
+  offset: number,
+  lineGraphemes?: Map<number, GraphemeRange[]>
+): TextRange | null {
   if (text.length === 0 || offset < 0) return null;
   const clampedOffset = offset >= text.length ? text.length - 1 : offset;
-  const graphemes = getLineGraphemes(text, clampedOffset);
+  const graphemes = getLineGraphemes(text, clampedOffset, lineGraphemes);
   let index = findGraphemeIndex(graphemes, clampedOffset);
   if (index === -1) return null;
 
   if (
     !isWord(graphemes[index].segment) &&
-    offset === graphemes[index].from &&
+    (clampedOffset === graphemes[index].from || graphemes[index].segment === "\r\n") &&
     index > 0 &&
     isWord(graphemes[index - 1].segment)
   ) {
@@ -554,13 +570,14 @@ function expandWord(text: string, offset: number): TextRange | null {
 function expandRunByGrapheme(
   text: string,
   range: TextRange,
-  predicate: (grapheme: string) => boolean
+  predicate: (grapheme: string) => boolean,
+  lineGraphemes?: Map<number, GraphemeRange[]>
 ): TextRange | null {
   const candidate = normalizeRange(range, text.length);
   if (candidate.from >= candidate.to) return null;
   if (candidate.to > lineEnd(text, candidate.from)) return null;
 
-  const graphemes = getLineGraphemes(text, candidate.from);
+  const graphemes = getLineGraphemes(text, candidate.from, lineGraphemes);
   const startIndex = findGraphemeIndex(graphemes, candidate.from);
   const endIndex = findGraphemeIndex(graphemes, candidate.to - 1);
   if (startIndex === -1 || endIndex === -1) return null;
@@ -582,12 +599,13 @@ function expandRunByGrapheme(
 function expandEdgesByGrapheme(
   text: string,
   candidate: TextRange,
-  predicate: (grapheme: string) => boolean
+  predicate: (grapheme: string) => boolean,
+  lineGraphemes?: Map<number, GraphemeRange[]>
 ): TextRange {
   let from = candidate.from;
   let to = candidate.to;
 
-  const leftGraphemes = getLineGraphemes(text, candidate.from);
+  const leftGraphemes = getLineGraphemes(text, candidate.from, lineGraphemes);
   if (from > 0 && leftGraphemes.length > 0) {
     let leftIndex = findGraphemeIndex(leftGraphemes, from);
     if (leftIndex !== -1) {
@@ -608,7 +626,7 @@ function expandEdgesByGrapheme(
       leftGraphemes.length > 0 &&
       to >= leftGraphemes[0].from &&
       to < leftGraphemes[leftGraphemes.length - 1].to;
-    const rightGraphemes = canReuseLeft ? leftGraphemes : getLineGraphemes(text, to);
+    const rightGraphemes = canReuseLeft ? leftGraphemes : getLineGraphemes(text, to, lineGraphemes);
     let rightIndex = findGraphemeIndex(rightGraphemes, to);
     while (
       rightIndex !== -1 &&
@@ -623,32 +641,60 @@ function expandEdgesByGrapheme(
   return { from, to };
 }
 
-function expandWordRun(text: string, range: TextRange): TextRange | null {
-  return expandRunByGrapheme(text, range, isWord);
+function expandWordRun(
+  text: string,
+  range: TextRange,
+  lineGraphemes?: Map<number, GraphemeRange[]>
+): TextRange | null {
+  return expandRunByGrapheme(text, range, isWord, lineGraphemes);
 }
 
-function expandBoundaryRun(text: string, range: TextRange, rules: SelectionRules): TextRange | null {
-  return expandRunByGrapheme(text, range, (grapheme) => isAllowedBoundaryCharacter(grapheme, rules));
+function expandBoundaryRun(
+  text: string,
+  range: TextRange,
+  rules: SelectionRules,
+  lineGraphemes?: Map<number, GraphemeRange[]>
+): TextRange | null {
+  return expandRunByGrapheme(
+    text,
+    range,
+    (grapheme) => isAllowedBoundaryCharacter(grapheme, rules),
+    lineGraphemes
+  );
 }
 
-function expandAdjacentBoundaries(text: string, range: TextRange, rules: SelectionRules): TextRange | null {
+function expandAdjacentBoundaries(
+  text: string,
+  range: TextRange,
+  rules: SelectionRules,
+  lineGraphemes?: Map<number, GraphemeRange[]>
+): TextRange | null {
   const candidate = normalizeRange(range, text.length);
   if (candidate.from >= candidate.to) return null;
 
-  const expanded = expandEdgesByGrapheme(text, candidate, (grapheme) =>
-    isAllowedBoundaryCharacter(grapheme, rules)
+  const expanded = expandEdgesByGrapheme(
+    text,
+    candidate,
+    (grapheme) => isAllowedBoundaryCharacter(grapheme, rules),
+    lineGraphemes
   );
   return expanded.from === candidate.from && expanded.to === candidate.to ? null : expanded;
 }
 
-function expandToken(text: string, range: TextRange, rules: SelectionRules): TextRange | null {
+function expandToken(
+  text: string,
+  range: TextRange,
+  rules: SelectionRules,
+  lineGraphemes?: Map<number, GraphemeRange[]>
+): TextRange | null {
   const candidate = trimOuterWhitespace(text, range);
   if (candidate.from >= candidate.to) return null;
 
   return expandEdgesByGrapheme(
     text,
     candidate,
-    (grapheme) => !isWhitespace(grapheme) && (rules.punctuation || !isPunctuationOrSymbol(grapheme))
+    (grapheme) => !isWhitespace(grapheme) && (rules.punctuation || !isPunctuationOrSymbol(grapheme)),
+    lineGraphemes
   );
 }
 
@@ -1042,7 +1088,7 @@ export function expandSelection(
   const isOnHeadingLine = rules.heading && headingLevelAt(context, lineIndex) !== null;
   const headingRanges = rules.heading ? headingHierarchyRanges(context, lineIndex) : [];
 
-  if (current.from === current.to) candidates.push(expandWord(text, cursor));
+  if (current.from === current.to) candidates.push(expandWord(text, cursor, context.lineGraphemes));
 
   if (fenceContext) {
     const codeScope = fenceContext.contentRange ?? fenceContext.range;
@@ -1077,7 +1123,7 @@ export function expandSelection(
       };
       if (rangeContains(itemContentScope, current)) {
         candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
-        candidates.push(expandWordRun(text, current));
+        candidates.push(expandWordRun(text, current, context.lineGraphemes));
       }
     }
     candidates.push(...getListExpansionRanges(context, current));
@@ -1085,17 +1131,17 @@ export function expandSelection(
     if (current.from !== current.to) {
       const headingLineScope = { from: currentLine.start, to: currentLine.end };
       candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
-      candidates.push(expandWordRun(text, current));
+      candidates.push(expandWordRun(text, current, context.lineGraphemes));
     }
     candidates.push({ from: currentLine.start, to: currentLine.end });
   } else {
     if (current.from !== current.to) {
       const paragraphScope = expandParagraph(context, current) ?? { from: 0, to: text.length };
       candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
-      candidates.push(expandAdjacentBoundaries(text, current, rules));
-      candidates.push(expandBoundaryRun(text, current, rules));
-      candidates.push(expandWordRun(text, current));
-      candidates.push(expandToken(text, current, rules));
+      candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
+      candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
+      candidates.push(expandWordRun(text, current, context.lineGraphemes));
+      candidates.push(expandToken(text, current, rules, context.lineGraphemes));
     }
     if (rules.line) {
       candidates.push(getCodeLineRange(text, current));

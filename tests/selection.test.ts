@@ -335,9 +335,115 @@ test("selects full emoji grapheme clusters without splitting surrogate pairs or 
   assert.equal(selected(adjacentHeart, hello), "hello");
   const withHeart = expandSelection(adjacentHeart, { anchor: hello.from, head: hello.to }, allRules);
   assert.equal(selected(adjacentHeart, withHeart), "hello❤️");
-  const world = at(adjacentHeart, "world");
-  const withoutPunctuation = expandSelection(adjacentHeart, world, { ...allRules, punctuation: false });
-  assert.equal(selected(adjacentHeart, withoutPunctuation), "hello❤️world");
+
+  const paddedHeart = "!! hello❤️world !!!";
+  const world = at(paddedHeart, "world");
+  const withPunctuation = expandSelection(paddedHeart, world, allRules);
+  assert.deepEqual(withPunctuation, { from: paddedHeart.indexOf("❤️"), to: paddedHeart.length });
+  assert.equal(selected(paddedHeart, withPunctuation), "❤️world !!!");
+  const withoutPunctuation = expandSelection(paddedHeart, world, { ...allRules, punctuation: false });
+  assert.deepEqual(withoutPunctuation, { from: world.anchor, to: world.head + 1 });
+  assert.equal(selected(paddedHeart, withoutPunctuation), "world ");
+  const withoutPunctuationOrWhitespace = expandSelection(paddedHeart, world, {
+    ...allRules,
+    punctuation: false,
+    whitespace: false
+  });
+  assert.deepEqual(withoutPunctuationOrWhitespace, { from: 0, to: paddedHeart.length });
+  assert.equal(selected(paddedHeart, withoutPunctuationOrWhitespace), paddedHeart);
+});
+
+test("matches baseline EOF non-word behavior and CRLF consistency alongside EOF emojis", () => {
+  const lf = "abc\n";
+  assert.deepEqual(expandSelection(lf, { anchor: 3, head: 3 }, allRules), { from: 0, to: 3 });
+  assert.deepEqual(expandSelection(lf, { anchor: lf.length, head: lf.length }, allRules), {
+    from: 0,
+    to: lf.length
+  });
+
+  const bang = "hello!";
+  assert.deepEqual(expandSelection(bang, { anchor: 5, head: 5 }, allRules), { from: 0, to: 5 });
+  assert.deepEqual(expandSelection(bang, { anchor: bang.length, head: bang.length }, allRules), {
+    from: 0,
+    to: bang.length
+  });
+
+  const trailingSpace = "hello ";
+  assert.deepEqual(expandSelection(trailingSpace, { anchor: 5, head: 5 }, allRules), { from: 0, to: 5 });
+  assert.deepEqual(
+    expandSelection(trailingSpace, { anchor: trailingSpace.length, head: trailingSpace.length }, allRules),
+    { from: 0, to: trailingSpace.length }
+  );
+
+  const crlf = "abc\r\n";
+  assert.deepEqual(expandSelection(crlf, { anchor: 3, head: 3 }, allRules), { from: 0, to: 3 });
+  assert.deepEqual(expandSelection(crlf, { anchor: 4, head: 4 }, allRules), { from: 0, to: 4 });
+  assert.deepEqual(expandSelection(crlf, { anchor: crlf.length, head: crlf.length }, allRules), {
+    from: 0,
+    to: crlf.length
+  });
+
+  const spacedEmoji = "测试 🚀";
+  assert.equal(
+    selected(spacedEmoji, expandSelection(spacedEmoji, { anchor: spacedEmoji.length, head: spacedEmoji.length }, allRules)),
+    "🚀"
+  );
+
+  const adjacentEmoji = "测试🚀";
+  assert.equal(
+    selected(
+      adjacentEmoji,
+      expandSelection(adjacentEmoji, { anchor: adjacentEmoji.length, head: adjacentEmoji.length }, allRules)
+    ),
+    "🚀"
+  );
+
+  const trailingFamily = "测试👨‍👩‍👧‍👦";
+  assert.equal(
+    selected(
+      trailingFamily,
+      expandSelection(trailingFamily, { anchor: trailingFamily.length, head: trailingFamily.length }, allRules)
+    ),
+    "👨‍👩‍👧‍👦"
+  );
+});
+
+test("classifies keycap emoji as a non-word symbol boundary consistently with other emojis", () => {
+  const keycapText = "a1️⃣b";
+  const keycap = "1️⃣";
+  const a = expandSelection(keycapText, { anchor: 0, head: 0 }, allRules);
+  assert.equal(selected(keycapText, a), "a");
+  const withKeycap = expandSelection(keycapText, { anchor: a.from, head: a.to }, allRules);
+  assert.equal(selected(keycapText, withKeycap), `a${keycap}`);
+  const fullToken = expandSelection(keycapText, { anchor: withKeycap.from, head: withKeycap.to }, allRules);
+  assert.equal(selected(keycapText, fullToken), keycapText);
+
+  const insideKeycap = expandSelection(keycapText, { anchor: 2, head: 2 }, allRules);
+  assert.equal(selected(keycapText, insideKeycap), keycap);
+
+  const trailingKeycap = `a${keycap}`;
+  const atKeycapEnd = expandSelection(
+    trailingKeycap,
+    { anchor: trailingKeycap.length, head: trailingKeycap.length },
+    allRules
+  );
+  assert.equal(selected(trailingKeycap, atKeycapEnd), keycap);
+
+  const paddedKeycap = "!! a1️⃣b !!!";
+  const b = at(paddedKeycap, "b");
+  const withPunctuation = expandSelection(paddedKeycap, b, allRules);
+  assert.deepEqual(withPunctuation, { from: paddedKeycap.indexOf(keycap), to: paddedKeycap.length });
+  assert.equal(selected(paddedKeycap, withPunctuation), `${keycap}b !!!`);
+  const withoutPunctuation = expandSelection(paddedKeycap, b, { ...allRules, punctuation: false });
+  assert.deepEqual(withoutPunctuation, { from: b.anchor, to: b.head + 1 });
+  assert.equal(selected(paddedKeycap, withoutPunctuation), "b ");
+  const withoutPunctuationOrWhitespace = expandSelection(paddedKeycap, b, {
+    ...allRules,
+    punctuation: false,
+    whitespace: false
+  });
+  assert.deepEqual(withoutPunctuationOrWhitespace, { from: 0, to: paddedKeycap.length });
+  assert.equal(selected(paddedKeycap, withoutPunctuationOrWhitespace), paddedKeycap);
 });
 
 test("recognizes non-BMP CJK Extension B and mathematical letters as words", () => {
@@ -376,7 +482,9 @@ test("recognizes non-BMP CJK Extension B and mathematical letters as words", () 
   assert.equal(selected(mixedMath, expandedMixedFromNonBmp), "foo𝐀𝐁bar");
 });
 
-test("falls back to full code points when Intl.Segmenter is unavailable", () => {
+test("falls back to single code-point / surrogate-pair preservation when Intl.Segmenter is unavailable", () => {
+  // Without Intl.Segmenter, segmentation preserves single UTF-16 surrogate pairs
+  // rather than full multi-code-point grapheme clusters (ZWJ / flags / VS16).
   const intlObject = Intl as unknown as { Segmenter?: unknown };
   const originalSegmenter = intlObject.Segmenter;
   intlObject.Segmenter = undefined;
