@@ -443,4 +443,75 @@ test("supports local pairing inside inline code spans and multi-backtick spans",
   const tripleInline = "```a*b``` and ```c*d```";
   const tripleMiddle = at(tripleInline, "and");
   assert.equal(selected(tripleInline, expandSelection(tripleInline, tripleMiddle, noBoundaryRules)), tripleInline);
+
+  const doubleBacktick = "Use ``a `b` c`` here";
+  const innerB = at(doubleBacktick, "b");
+  const doubleInner = expandSelection(doubleBacktick, innerB, allRules);
+  const doubleOuter = expandSelection(
+    doubleBacktick,
+    { anchor: doubleInner.from, head: doubleInner.to },
+    allRules
+  );
+  assert.equal(selected(doubleBacktick, doubleInner), "a `b` c");
+  assert.equal(selected(doubleBacktick, doubleOuter), "``a `b` c``");
+});
+
+test("handles multi-line inline code spans and paragraph boundaries without leaking backticks", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const multilineSpanMath = "Use `$$\nto start math` and `$$` to end it.";
+  const andWord = at(multilineSpanMath, "and");
+  assert.equal(
+    selected(multilineSpanMath, expandSelection(multilineSpanMath, andWord, noBoundaryRules)),
+    "to start math` and `$$` to end it."
+  );
+
+  const insideSpan = at(multilineSpanMath, "start");
+  const spanInner = expandSelection(multilineSpanMath, insideSpan, allRules);
+  const spanOuter = expandSelection(
+    multilineSpanMath,
+    { anchor: spanInner.from, head: spanInner.to },
+    allRules
+  );
+  assert.equal(selected(multilineSpanMath, spanInner), "$$\nto start math");
+  assert.equal(selected(multilineSpanMath, spanOuter), "`$$\nto start math`");
+
+  const unclosedParaLatex = "First paragraph with `unclosed\n\nSecond `$$` and `$$` here";
+  const paraLatexAnd = at(unclosedParaLatex, "and");
+  assert.equal(
+    selected(unclosedParaLatex, expandSelection(unclosedParaLatex, paraLatexAnd, noBoundaryRules)),
+    "Second `$$` and `$$` here"
+  );
+
+  const unclosedParaDelimiters = "First paragraph with `unclosed\n\nSecond `a * b` and `c * d` here";
+  const paraDelimsAnd = at(unclosedParaDelimiters, "and");
+  assert.equal(
+    selected(unclosedParaDelimiters, expandSelection(unclosedParaDelimiters, paraDelimsAnd, noBoundaryRules)),
+    "Second `a * b` and `c * d` here"
+  );
+});
+
+test("preserves LaTeX math containing backticks while isolating dollar signs inside inline code", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const inlineMathWithBackticks = "Formula $a `b` c$ here.";
+  const inlineVarA = at(inlineMathWithBackticks, "a", 1);
+  assert.equal(
+    selected(inlineMathWithBackticks, expandSelection(inlineMathWithBackticks, inlineVarA, allRules)),
+    "$a `b` c$"
+  );
+
+  const displayMathWithBackticks = "Block $$a `b` c$$ here.";
+  const displayVarA = at(displayMathWithBackticks, "a");
+  assert.equal(
+    selected(displayMathWithBackticks, expandSelection(displayMathWithBackticks, displayVarA, allRules)),
+    "$$a `b` c$$"
+  );
+
+  const inlineCodeDollars = "Use `$` and `$` here.";
+  const betweenDollars = at(inlineCodeDollars, "and");
+  assert.equal(
+    selected(inlineCodeDollars, expandSelection(inlineCodeDollars, betweenDollars, noBoundaryRules)),
+    inlineCodeDollars
+  );
 });
