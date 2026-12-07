@@ -591,4 +591,113 @@ test("flushes inline code runs at list, blockquote, and setext/thematic-break bo
     ),
     "  to start` and `$$`"
   );
+
+  // CommonMark lazy blockquote continuation preserves multi-line inline code span
+  const lazyQuoteCode = "> Note that `$x$\nis inline code` here.";
+  const lazyQuoteInner = expandSelection(lazyQuoteCode, at(lazyQuoteCode, "x"), noBoundaryRules);
+  const lazyQuoteOuter = expandSelection(
+    lazyQuoteCode,
+    { anchor: lazyQuoteInner.from, head: lazyQuoteInner.to },
+    noBoundaryRules
+  );
+  assert.equal(selected(lazyQuoteCode, lazyQuoteInner), "$x$\nis inline code");
+  assert.equal(selected(lazyQuoteCode, lazyQuoteOuter), "`$x$\nis inline code`");
+
+  // Mid-paragraph non-interrupting ordered list numbers (2., 10.) do not split inline code spans
+  const noBoundaryNoList: SelectionRules = { ...noBoundaryRules, list: false };
+  const nonInterruptingTwo = "The steps are `first\n2. $x$ second` done.";
+  // Must not treat $x$ as LaTeX math (even with allRules)
+  assert.notEqual(
+    selected(nonInterruptingTwo, expandSelection(nonInterruptingTwo, at(nonInterruptingTwo, "x"), allRules)),
+    "$x$"
+  );
+  const nonInterruptingTwoInner = expandSelection(
+    nonInterruptingTwo,
+    at(nonInterruptingTwo, "x"),
+    noBoundaryNoList
+  );
+  const nonInterruptingTwoOuter = expandSelection(
+    nonInterruptingTwo,
+    { anchor: nonInterruptingTwoInner.from, head: nonInterruptingTwoInner.to },
+    noBoundaryNoList
+  );
+  assert.equal(selected(nonInterruptingTwo, nonInterruptingTwoInner), "first\n2. $x$ second");
+  assert.equal(selected(nonInterruptingTwo, nonInterruptingTwoOuter), "`first\n2. $x$ second`");
+
+  const nonInterruptingTen = "The steps are `first\n10. $x$ second` done.";
+  assert.notEqual(
+    selected(nonInterruptingTen, expandSelection(nonInterruptingTen, at(nonInterruptingTen, "x"), allRules)),
+    "$x$"
+  );
+  const nonInterruptingTenInner = expandSelection(
+    nonInterruptingTen,
+    at(nonInterruptingTen, "first"),
+    allRules
+  );
+  const nonInterruptingTenOuter = expandSelection(
+    nonInterruptingTen,
+    { anchor: nonInterruptingTenInner.from, head: nonInterruptingTenInner.to },
+    allRules
+  );
+  assert.equal(selected(nonInterruptingTen, nonInterruptingTenInner), "first\n10. $x$ second");
+  assert.equal(selected(nonInterruptingTen, nonInterruptingTenOuter), "`first\n10. $x$ second`");
+
+  // Ordered list sibling items still flush at item boundaries
+  const orderedListBoundary = "1. `foo\n2. bar $x$ and `y`";
+  assert.equal(
+    selected(orderedListBoundary, expandSelection(orderedListBoundary, at(orderedListBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(
+      orderedListBoundary,
+      expandSelection(orderedListBoundary, at(orderedListBoundary, "y"), listBoundaryNoList)
+    ),
+    "`y`"
+  );
+
+  const orderedListFromTwo = "2. `foo\n3. bar $x$ and `y`";
+  assert.equal(
+    selected(orderedListFromTwo, expandSelection(orderedListFromTwo, at(orderedListFromTwo, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(
+      orderedListFromTwo,
+      expandSelection(orderedListFromTwo, at(orderedListFromTwo, "y"), listBoundaryNoList)
+    ),
+    "`y`"
+  );
+
+  // Interrupting unordered and 1. list items flush an unclosed backtick from a preceding paragraph
+  const paraToBullet = "para `a\n- item $x$ and `b`";
+  assert.equal(
+    selected(paraToBullet, expandSelection(paraToBullet, at(paraToBullet, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(paraToBullet, expandSelection(paraToBullet, at(paraToBullet, "b"), listBoundaryNoList)),
+    "`b`"
+  );
+
+  // CRLF thematic breaks (*** and ___) flush preceding unclosed backticks
+  const crlfAsterisks = "Head `a\r\n***\r\npara *em* and $x$ with `b";
+  assert.equal(
+    selected(crlfAsterisks, expandSelection(crlfAsterisks, at(crlfAsterisks, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(crlfAsterisks, expandSelection(crlfAsterisks, at(crlfAsterisks, "em"), allRules)),
+    "*em*"
+  );
+
+  const crlfUnderscores = "Head `a\r\n___\r\npara *em* and $x$ with `b";
+  assert.equal(
+    selected(crlfUnderscores, expandSelection(crlfUnderscores, at(crlfUnderscores, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(crlfUnderscores, expandSelection(crlfUnderscores, at(crlfUnderscores, "em"), allRules)),
+    "*em*"
+  );
 });

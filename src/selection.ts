@@ -38,6 +38,7 @@ const WHITESPACE = /\s/u;
 const WORD = /[\p{L}\p{M}\p{N}_]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const LIST_MARKER = /^(\s*)(?:(?:[-+*]|\d+[.)])\s+)/u;
+const INTERRUPTING_LIST_MARKER = /^\s*(?:[-+*]|1[.)])\s+\S/u;
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
 const FRONTMATTER_OPEN = /^---\s*$/u;
@@ -358,17 +359,20 @@ function collectInlineCodeSpans(
   let runStart: number | null = null;
   let runEnd = 0;
   let currentQuoteDepth = 0;
+  let inListRun = false;
 
   const flushRun = (): void => {
     if (runStart !== null) {
       spans.push(...findInlineCodeSpansInRange(text, runStart, runEnd));
       runStart = null;
     }
+    inListRun = false;
   };
 
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
-    if (shouldSkipLine?.(index) || isBlankLine(line.text)) {
+    const lineText = line.text.endsWith("\r") ? line.text.slice(0, -1) : line.text;
+    if (shouldSkipLine?.(index) || isBlankLine(lineText)) {
       flushRun();
       currentQuoteDepth = 0;
       continue;
@@ -381,27 +385,37 @@ function collectInlineCodeSpans(
       continue;
     }
 
-    const { quoteDepth, innerText } = stripBlockquoteMarkers(line.text);
-    if (quoteDepth !== currentQuoteDepth) {
+    const { quoteDepth, innerText } = stripBlockquoteMarkers(lineText);
+    if (runStart === null) {
+      currentQuoteDepth = quoteDepth;
+    } else if (quoteDepth > currentQuoteDepth) {
       flushRun();
       currentQuoteDepth = quoteDepth;
     }
 
     if (isBlankLine(innerText) || THEMATIC_OR_SETEXT_LINE.test(innerText)) {
       flushRun();
+      currentQuoteDepth = quoteDepth;
       continue;
     }
 
     if (ATX_HEADING_LINE.test(innerText)) {
       flushRun();
+      currentQuoteDepth = quoteDepth;
       spans.push(...findInlineCodeSpansInRange(text, line.start, line.end));
       continue;
     }
 
-    if (LIST_MARKER.test(innerText)) {
+    const startsListItem =
+      runStart === null || inListRun
+        ? LIST_MARKER.test(innerText)
+        : INTERRUPTING_LIST_MARKER.test(innerText);
+    if (startsListItem) {
       flushRun();
+      currentQuoteDepth = quoteDepth;
       runStart = line.start;
       runEnd = line.end;
+      inListRun = true;
       continue;
     }
 
