@@ -24,8 +24,7 @@ const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
 const ATX_HEADING_LINE = /^\s{0,3}(#{1,6})(?:\s+|$)/u;
 const BLOCKQUOTE_PREFIX = /^\s{0,3}>[ \t]?/u;
 const THEMATIC_OR_SETEXT_LINE = /^\s{0,3}(?:=+\s*|-+\s*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
-const LATEX_BLOCK_START = /^\s*\\(?:begin\{([^}]+)\}|\[)/u;
-const LATEX_BLOCK_END = /^\s*\\(?:end\{([^}]+)\}|\])/u;
+const LATEX_ENV_TOKEN = /\\(?:begin\{([^}\r\n]+)\}|end\{([^}\r\n]+)\}|\[|\])/gu;
 const wordSegmenter = (() => {
     const intlWithSegmenter = Intl;
     return typeof intlWithSegmenter.Segmenter === "function"
@@ -341,52 +340,126 @@ function findInlineCodeSpansInScope(text, scope) {
 function parseDocumentInlineCodeSpans(text, lines, fences, frontmatter) {
     return collectInlineCodeSpans(text, lines, (index) => isLineInsideFence(fences, index) || isLineInsideFrontmatter(frontmatter, index));
 }
-function parseLatexRanges(context) {
+// For multi-line LaTeX blocks, strip only the delimiter-line newlines while preserving
+// line indentation and internal blank lines (consistent with FenceContext.contentRange).
+// For single-line LaTeX forms, trim inline whitespace adjacent to the delimiters.
+function getLatexInnerRange(text, openEnd, closeStart) {
+    if (openEnd >= closeStart)
+        return null;
+    let from = openEnd;
+    let to = closeStart;
+    let lead = from;
+    while (lead < to && isInlineWhitespace(text[lead]))
+        lead += 1;
+    if (lead < to && text[lead] === "\r" && lead + 1 < to && text[lead + 1] === "\n") {
+        from = lead + 2;
+    }
+    else if (lead < to && text[lead] === "\n") {
+        from = lead + 1;
+    }
+    else {
+        from = lead;
+    }
+    let trail = to;
+    while (trail > from && isInlineWhitespace(text[trail - 1]))
+        trail -= 1;
+    if (trail > from && text[trail - 1] === "\n") {
+        to = trail - 1;
+        if (to > from && text[to - 1] === "\r")
+            to -= 1;
+    }
+    else {
+        to = trail;
+    }
+    if (from >= to)
+        return null;
+    for (let index = from; index < to; index += 1) {
+        if (!isWhitespace(text[index]))
+            return { from, to };
+    }
+    return null;
+}
+function pushLatexPair(ranges, text, openStart, openEnd, closeStart, closeEnd, target) {
+    const outer = { from: openStart, to: closeEnd };
+    if (!rangeContains(outer, target))
+        return;
+    const inner = getLatexInnerRange(text, openEnd, closeStart);
+    if (inner && rangeContains(inner, target)) {
+        ranges.push(inner);
+    }
+    ranges.push(outer);
+}
+function parseLatexRanges(context, target) {
     const { text, lines, fences, inlineCodeSpans } = context;
     const ranges = [];
     const stack = [];
-    for (let index = 0; index < lines.length; index += 1) {
-        if (isLineInsideFence(fences, index))
-            continue;
-        const line = lines[index];
-        const startMatch = line.text.match(LATEX_BLOCK_START);
-        if (startMatch) {
-            stack.push({ start: line.start, environment: startMatch[1] ?? null });
-            continue;
-        }
-        const endMatch = line.text.match(LATEX_BLOCK_END);
-        if (endMatch && stack.length > 0) {
-            const opening = stack.pop();
-            if (opening && (!opening.environment || !endMatch[1] || opening.environment === endMatch[1])) {
-                ranges.push({ from: opening.start, to: line.end });
-            }
-        }
-    }
-    while (stack.length > 0) {
-        const opening = stack.pop();
-        if (opening)
-            ranges.push({ from: opening.start, to: text.length });
-    }
-    // Mask fenced code blocks and inline code spans to spaces so `$` / `$$` inside
-    // code cannot act as LaTeX delimiters. Only reject candidates that overlap a
-    // fenced code block so real math containing backticks (e.g. `$a `b` c$`) still matches.
+    // Mask fenced code blocks and inline code spans to spaces so `$` / `$$` /
+    // `\[` / `\begin{...}` inside code cannot act as LaTeX delimiters. Only reject
+    // candidates that overlap a fenced code block so real math containing backticks
+    // (e.g. `$a `b` c$`) still matches.
     const excludedRanges = [
         ...fences.map((fence) => fence.range),
         ...inlineCodeSpans
     ];
     const maskedText = maskRanges(text, excludedRanges);
-    const inlinePattern = /\$\$[\s\S]*?\$\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
+    for (let index = 0; index < lines.length; index += 1) {
+        if (isLineInsideFence(fences, index))
+            continue;
+        const line = lines[index];
+        const maskedLine = maskedText.slice(line.start, line.end);
+        for (const tokenMatch of maskedLine.matchAll(LATEX_ENV_TOKEN)) {
+            const tokenStart = line.start + (tokenMatch.index ?? 0);
+            if (isEscaped(text, tokenStart))
+                continue;
+            const tokenEnd = tokenStart + tokenMatch[0].length;
+            const beginEnv = tokenMatch[1];
+            const endEnv = tokenMatch[2];
+            if (beginEnv !== undefined || tokenMatch[0] === "\\[") {
+                stack.push({
+                    openStart: tokenStart,
+                    openEnd: tokenEnd,
+                    environment: beginEnv ?? null
+                });
+                continue;
+            }
+            const targetEnvironment = endEnv ?? null;
+            for (let stackIndex = stack.length - 1; stackIndex >= 0; stackIndex -= 1) {
+                if (stack[stackIndex].environment !== targetEnvironment)
+                    continue;
+                const opening = stack[stackIndex];
+                stack.length = stackIndex;
+                const outer = { from: opening.openStart, to: tokenEnd };
+                if (!rangeOverlapsFence(fences, outer)) {
+                    pushLatexPair(ranges, text, opening.openStart, opening.openEnd, tokenStart, tokenEnd, target);
+                }
+                break;
+            }
+        }
+    }
+    while (stack.length > 0) {
+        const opening = stack.pop();
+        if (!opening)
+            continue;
+        const outer = { from: opening.openStart, to: text.length };
+        if (!rangeOverlapsFence(fences, outer)) {
+            pushLatexPair(ranges, text, opening.openStart, opening.openEnd, text.length, text.length, target);
+        }
+    }
+    const inlinePattern = /(?<![\\$])\$\$(?:[^\\$]|\\[\s\S]|\$(?!\$))*?\$\$(?!\$)|(?<!\\)\\\((?:[^\\]|\\[^)])*?\\\)|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
     for (const match of maskedText.matchAll(inlinePattern)) {
+        const matched = match[0];
         const from = match.index ?? 0;
-        const candidate = { from, to: from + match[0].length };
+        const to = from + matched.length;
+        const candidate = { from, to };
         if (rangeOverlapsFence(fences, candidate))
             continue;
-        ranges.push(candidate);
+        const delimiterLength = matched.startsWith("$$") || matched.startsWith("\\(") ? 2 : 1;
+        pushLatexPair(ranges, text, from, from + delimiterLength, to - delimiterLength, to, target);
     }
-    return ranges.sort((left, right) => left.to - left.from - (right.to - right.from) || right.from - left.from);
+    return sortRangesInnermostFirst(ranges);
 }
 function findContainingLatexRanges(context, range) {
-    return parseLatexRanges(context).filter((candidate) => rangeContains(candidate, range));
+    return parseLatexRanges(context, range);
 }
 function findContainingFenceContext(context, range) {
     return context.fences.find((fence) => rangeContains(fence.range, range)) ?? null;
@@ -961,8 +1034,10 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     }
     else if (latexRanges.length > 0) {
         const latexScope = latexRanges[latexRanges.length - 1];
-        candidates.push(...addSurroundingPairRanges(text, current, false, latexScope));
-        candidates.push(...latexRanges);
+        candidates.push(...sortRangesInnermostFirst([
+            ...addSurroundingPairRanges(text, current, false, latexScope),
+            ...latexRanges
+        ]));
         if (listInfo) {
             candidates.push(...getListExpansionRanges(context, current));
         }
