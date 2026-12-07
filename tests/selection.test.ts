@@ -489,3 +489,437 @@ test("expands body before including YAML frontmatter", () => {
   assert.equal(selected(text, body), "\nhello world");
   assert.equal(selected(text, full), text);
 });
+
+test("isolates inline code spans from same-line Markdown delimiters and quotes", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const spacedText = "Use `a * b` and `c * d` here";
+  const spacedMiddle = at(spacedText, "and");
+  assert.equal(selected(spacedText, expandSelection(spacedText, spacedMiddle, noBoundaryRules)), spacedText);
+
+  const tightText = "Use `a*b` and `c*d` here";
+  const tightMiddle = at(tightText, "and");
+  assert.equal(selected(tightText, expandSelection(tightText, tightMiddle, noBoundaryRules)), tightText);
+
+  const separated = "Use `a*b` foo and bar `c*d` here";
+  const separatedMiddle = at(separated, "and");
+  const separatedNext = expandSelection(separated, separatedMiddle, allRules);
+  const separatedLine = expandSelection(
+    separated,
+    { anchor: separatedNext.from, head: separatedNext.to },
+    allRules
+  );
+  assert.equal(selected(separated, separatedNext), " and ");
+  assert.equal(selected(separated, separatedLine), separated);
+
+  const boldCode = "Use `**a` foo and bar `b**` here";
+  const boldMiddle = at(boldCode, "and");
+  const boldNext = expandSelection(boldCode, boldMiddle, allRules);
+  const boldLine = expandSelection(boldCode, { anchor: boldNext.from, head: boldNext.to }, allRules);
+  assert.equal(selected(boldCode, boldNext), " and ");
+  assert.equal(selected(boldCode, boldLine), boldCode);
+
+  const inside = at(spacedText, "b");
+  const innerCode = expandSelection(spacedText, inside, allRules);
+  const outerCode = expandSelection(spacedText, { anchor: innerCode.from, head: innerCode.to }, allRules);
+  assert.equal(selected(spacedText, innerCode), "a * b");
+  assert.equal(selected(spacedText, outerCode), "`a * b`");
+
+  const wrappedEmphasis = "See *italic `a*b` text* end";
+  const italicWord = at(wrappedEmphasis, "italic");
+  const emphasisInner = expandSelection(wrappedEmphasis, italicWord, allRules);
+  const emphasisOuter = expandSelection(
+    wrappedEmphasis,
+    { anchor: emphasisInner.from, head: emphasisInner.to },
+    allRules
+  );
+  assert.equal(selected(wrappedEmphasis, emphasisInner), "italic `a*b` text");
+  assert.equal(selected(wrappedEmphasis, emphasisOuter), "*italic `a*b` text*");
+
+  const quoted = "Say \"hello `\"` world\" now";
+  const quoteWord = at(quoted, "hello");
+  const quoteInner = expandSelection(quoted, quoteWord, allRules);
+  const quoteOuter = expandSelection(quoted, { anchor: quoteInner.from, head: quoteInner.to }, allRules);
+  assert.equal(selected(quoted, quoteInner), "hello `\"` world");
+  assert.equal(selected(quoted, quoteOuter), "\"hello `\"` world\"");
+});
+
+test("isolates inline code spans from asymmetric bracket pairing", () => {
+  const text = "Type `(` to open a group (hello world).";
+  const hello = at(text, "hello");
+  const groupInner = expandSelection(text, hello, allRules);
+  const groupOuter = expandSelection(text, { anchor: groupInner.from, head: groupInner.to }, allRules);
+  assert.equal(selected(text, groupInner), "hello world");
+  assert.equal(selected(text, groupOuter), "(hello world)");
+
+  const openWord = at(text, "open");
+  const openWithSpaces = expandSelection(text, openWord, allRules);
+  const openLine = expandSelection(text, { anchor: openWithSpaces.from, head: openWithSpaces.to }, allRules);
+  assert.equal(selected(text, openWithSpaces), " open ");
+  assert.equal(selected(text, openLine), text);
+
+  const nestedOpen = "Wrap (prefix `(` suffix) cleanly.";
+  const prefix = at(nestedOpen, "prefix");
+  const nestedOpenInner = expandSelection(nestedOpen, prefix, allRules);
+  const nestedOpenOuter = expandSelection(
+    nestedOpen,
+    { anchor: nestedOpenInner.from, head: nestedOpenInner.to },
+    allRules
+  );
+  assert.equal(selected(nestedOpen, nestedOpenInner), "prefix `(` suffix");
+  assert.equal(selected(nestedOpen, nestedOpenOuter), "(prefix `(` suffix)");
+
+  const nestedClose = "Wrap (prefix `)` suffix) cleanly.";
+  const suffix = at(nestedClose, "suffix");
+  const nestedCloseInner = expandSelection(nestedClose, suffix, allRules);
+  const nestedCloseOuter = expandSelection(
+    nestedClose,
+    { anchor: nestedCloseInner.from, head: nestedCloseInner.to },
+    allRules
+  );
+  assert.equal(selected(nestedClose, nestedCloseInner), "prefix `)` suffix");
+  assert.equal(selected(nestedClose, nestedCloseOuter), "(prefix `)` suffix)");
+});
+
+test("isolates inline code spans from LaTeX detection", () => {
+  const text = "Use `$$` to start math, and `$$` to end it.";
+  const startWord = at(text, "start");
+  const withSpaces = expandSelection(text, startWord, allRules);
+  const line = expandSelection(text, { anchor: withSpaces.from, head: withSpaces.to }, allRules);
+  assert.equal(selected(text, withSpaces), " start ");
+  assert.equal(selected(text, line), text);
+
+  const inlineDollar = "Use `$` for inline math, like $a + b$ here.";
+  const inlineWord = at(inlineDollar, "inline");
+  const inlineWithSpaces = expandSelection(inlineDollar, inlineWord, allRules);
+  assert.equal(selected(inlineDollar, inlineWithSpaces), " inline ");
+
+  const mathContent = at(inlineDollar, "a + b");
+  const mathOuter = expandSelection(inlineDollar, mathContent, allRules);
+  assert.equal(selected(inlineDollar, mathOuter), "$a + b$");
+
+  const blockAfterCode = "Use `$$` to write $$x + y$$ in Markdown.";
+  const blockContent = at(blockAfterCode, "x + y");
+  const blockOuter = expandSelection(blockAfterCode, blockContent, allRules);
+  assert.equal(selected(blockAfterCode, blockOuter), "$$x + y$$");
+
+  const multilineInlineCodeMath = "Start with `$$` here.\n\nMiddle text.\n\nEnd with `$$` here.";
+  const middleWord = at(multilineInlineCodeMath, "Middle");
+  const middleWithSpace = expandSelection(multilineInlineCodeMath, middleWord, allRules);
+  const middleLine = expandSelection(
+    multilineInlineCodeMath,
+    { anchor: middleWithSpace.from, head: middleWithSpace.to },
+    allRules
+  );
+  assert.equal(selected(multilineInlineCodeMath, middleLine), "Middle text.");
+
+  const inlineCodeLatexEnv = "Use `\\[` and `\\begin{equation}` to open math.\n\nNext paragraph.";
+  const nextWord = at(inlineCodeLatexEnv, "Next");
+  const nextWithSpace = expandSelection(inlineCodeLatexEnv, nextWord, allRules);
+  const nextLine = expandSelection(
+    inlineCodeLatexEnv,
+    { anchor: nextWithSpace.from, head: nextWithSpace.to },
+    allRules
+  );
+  assert.equal(selected(inlineCodeLatexEnv, nextWithSpace), "Next ");
+  assert.equal(selected(inlineCodeLatexEnv, nextLine), "Next paragraph.");
+});
+
+test("supports local pairing inside inline code spans and multi-backtick spans", () => {
+  const localPairs = "Call `fn(\"hello\")` and `other(x)` here";
+  const hello = at(localPairs, "hello");
+  const quoted = expandSelection(localPairs, hello, allRules);
+  const parens = expandSelection(localPairs, { anchor: quoted.from, head: quoted.to }, allRules);
+  const innerCode = expandSelection(localPairs, { anchor: parens.from, head: parens.to }, allRules);
+  const outerCode = expandSelection(localPairs, { anchor: innerCode.from, head: innerCode.to }, allRules);
+  assert.equal(selected(localPairs, quoted), "\"hello\"");
+  assert.equal(selected(localPairs, parens), "(\"hello\")");
+  assert.equal(selected(localPairs, innerCode), "fn(\"hello\")");
+  assert.equal(selected(localPairs, outerCode), "`fn(\"hello\")`");
+
+  const unmatchedAcross = "Use `fn(a` and `b)` here";
+  const arg = at(unmatchedAcross, "a", 0);
+  const innerUnmatched = expandSelection(unmatchedAcross, arg, allRules);
+  const outerUnmatched = expandSelection(
+    unmatchedAcross,
+    { anchor: innerUnmatched.from, head: innerUnmatched.to },
+    allRules
+  );
+  assert.equal(selected(unmatchedAcross, innerUnmatched), "fn(a");
+  assert.equal(selected(unmatchedAcross, outerUnmatched), "`fn(a`");
+
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const multiBacktick = "Use ``a `b` *c`` and ``d* e`` here";
+  const between = at(multiBacktick, "and");
+  assert.equal(selected(multiBacktick, expandSelection(multiBacktick, between, noBoundaryRules)), multiBacktick);
+
+  const tripleInline = "```a*b``` and ```c*d```";
+  const tripleMiddle = at(tripleInline, "and");
+  assert.equal(selected(tripleInline, expandSelection(tripleInline, tripleMiddle, noBoundaryRules)), tripleInline);
+
+  const doubleBacktick = "Use ``a `b` c`` here";
+  const innerB = at(doubleBacktick, "b");
+  const doubleInner = expandSelection(doubleBacktick, innerB, allRules);
+  const doubleOuter = expandSelection(
+    doubleBacktick,
+    { anchor: doubleInner.from, head: doubleInner.to },
+    allRules
+  );
+  assert.equal(selected(doubleBacktick, doubleInner), "a `b` c");
+  assert.equal(selected(doubleBacktick, doubleOuter), "``a `b` c``");
+});
+
+test("handles multi-line inline code spans and paragraph boundaries without leaking backticks", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const multilineSpanMath = "Use `$$\nto start math` and `$$` to end it.";
+  const andWord = at(multilineSpanMath, "and");
+  assert.equal(
+    selected(multilineSpanMath, expandSelection(multilineSpanMath, andWord, noBoundaryRules)),
+    "to start math` and `$$` to end it."
+  );
+
+  const insideSpan = at(multilineSpanMath, "start");
+  const spanInner = expandSelection(multilineSpanMath, insideSpan, allRules);
+  const spanOuter = expandSelection(
+    multilineSpanMath,
+    { anchor: spanInner.from, head: spanInner.to },
+    allRules
+  );
+  assert.equal(selected(multilineSpanMath, spanInner), "$$\nto start math");
+  assert.equal(selected(multilineSpanMath, spanOuter), "`$$\nto start math`");
+
+  const unclosedParaLatex = "First paragraph with `unclosed\n\nSecond `$$` and `$$` here";
+  const paraLatexAnd = at(unclosedParaLatex, "and");
+  assert.equal(
+    selected(unclosedParaLatex, expandSelection(unclosedParaLatex, paraLatexAnd, noBoundaryRules)),
+    "Second `$$` and `$$` here"
+  );
+
+  const unclosedParaDelimiters = "First paragraph with `unclosed\n\nSecond `a * b` and `c * d` here";
+  const paraDelimsAnd = at(unclosedParaDelimiters, "and");
+  assert.equal(
+    selected(unclosedParaDelimiters, expandSelection(unclosedParaDelimiters, paraDelimsAnd, noBoundaryRules)),
+    "Second `a * b` and `c * d` here"
+  );
+});
+
+test("preserves LaTeX math containing backticks while isolating dollar signs inside inline code", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const inlineMathWithBackticks = "Formula $a `b` c$ here.";
+  const inlineVarA = at(inlineMathWithBackticks, "a", 1);
+  const inlineInner = expandSelection(inlineMathWithBackticks, inlineVarA, allRules);
+  const inlineOuter = expandSelection(
+    inlineMathWithBackticks,
+    { anchor: inlineInner.from, head: inlineInner.to },
+    allRules
+  );
+  assert.equal(selected(inlineMathWithBackticks, inlineInner), "a `b` c");
+  assert.equal(selected(inlineMathWithBackticks, inlineOuter), "$a `b` c$");
+
+  const displayMathWithBackticks = "Block $$a `b` c$$ here.";
+  const displayVarA = at(displayMathWithBackticks, "a");
+  const displayInner = expandSelection(displayMathWithBackticks, displayVarA, allRules);
+  const displayOuter = expandSelection(
+    displayMathWithBackticks,
+    { anchor: displayInner.from, head: displayInner.to },
+    allRules
+  );
+  assert.equal(selected(displayMathWithBackticks, displayInner), "a `b` c");
+  assert.equal(selected(displayMathWithBackticks, displayOuter), "$$a `b` c$$");
+
+  const inlineCodeDollars = "Use `$` and `$` here.";
+  const betweenDollars = at(inlineCodeDollars, "and");
+  assert.equal(
+    selected(inlineCodeDollars, expandSelection(inlineCodeDollars, betweenDollars, noBoundaryRules)),
+    inlineCodeDollars
+  );
+});
+
+test("flushes inline code runs at list, blockquote, and setext/thematic-break boundaries", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  // List item boundary: unclosed backtick in item 1 must not pair across into item 2
+  const listBoundary = "- `foo\n- bar $x$ and `y`";
+  assert.equal(
+    selected(listBoundary, expandSelection(listBoundary, at(listBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(listBoundary, expandSelection(listBoundary, at(listBoundary, "y"), allRules)),
+    "`y`"
+  );
+  // Also verify findInlineCodeSpansInScope flushes at list boundaries when paragraph scope spans both items
+  const listBoundaryNoList: SelectionRules = { ...allRules, list: false };
+  assert.equal(
+    selected(listBoundary, expandSelection(listBoundary, at(listBoundary, "y"), listBoundaryNoList)),
+    "`y`"
+  );
+
+  // Blockquote boundary: unclosed backtick before quote must not mask emphasis or math inside quote
+  const quoteBoundary = "para `a\n> quote *em* and $x$ with `b";
+  assert.equal(
+    selected(quoteBoundary, expandSelection(quoteBoundary, at(quoteBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(quoteBoundary, expandSelection(quoteBoundary, at(quoteBoundary, "em"), allRules)),
+    "*em*"
+  );
+
+  // Setext underline / thematic break boundary
+  const setextBoundary = "Head `a\n---\npara *em* and $x$ with `b";
+  assert.equal(
+    selected(setextBoundary, expandSelection(setextBoundary, at(setextBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(setextBoundary, expandSelection(setextBoundary, at(setextBoundary, "em"), allRules)),
+    "*em*"
+  );
+
+  // Valid multi-line inline code span inside a blockquote still works
+  const multilineInQuote = "> Use `$$\n> to start` and `$$`";
+  const quoteStartInner = expandSelection(multilineInQuote, at(multilineInQuote, "start"), allRules);
+  const quoteStartOuter = expandSelection(
+    multilineInQuote,
+    { anchor: quoteStartInner.from, head: quoteStartInner.to },
+    allRules
+  );
+  assert.equal(selected(multilineInQuote, quoteStartInner), "$$\n> to start");
+  assert.equal(selected(multilineInQuote, quoteStartOuter), "`$$\n> to start`");
+  assert.equal(
+    selected(multilineInQuote, expandSelection(multilineInQuote, at(multilineInQuote, "and"), noBoundaryRules)),
+    "> to start` and `$$`"
+  );
+
+  // Valid multi-line inline code span inside a single list item continuation still works
+  // even when preceded by a sibling list item with an unclosed backtick
+  const multilineInListItem = "- `unclosed\n- Use `$$\n  to start` and `$$`";
+  const listStartInner = expandSelection(multilineInListItem, at(multilineInListItem, "start"), allRules);
+  const listStartOuter = expandSelection(
+    multilineInListItem,
+    { anchor: listStartInner.from, head: listStartInner.to },
+    listBoundaryNoList
+  );
+  assert.equal(selected(multilineInListItem, listStartInner), "$$\n  to start");
+  assert.equal(selected(multilineInListItem, listStartOuter), "`$$\n  to start`");
+  assert.equal(
+    selected(
+      multilineInListItem,
+      expandSelection(multilineInListItem, at(multilineInListItem, "and"), noBoundaryRules)
+    ),
+    "  to start` and `$$`"
+  );
+
+  // CommonMark lazy blockquote continuation preserves multi-line inline code span
+  const lazyQuoteCode = "> Note that `$x$\nis inline code` here.";
+  const lazyQuoteInner = expandSelection(lazyQuoteCode, at(lazyQuoteCode, "x"), noBoundaryRules);
+  const lazyQuoteOuter = expandSelection(
+    lazyQuoteCode,
+    { anchor: lazyQuoteInner.from, head: lazyQuoteInner.to },
+    noBoundaryRules
+  );
+  assert.equal(selected(lazyQuoteCode, lazyQuoteInner), "$x$\nis inline code");
+  assert.equal(selected(lazyQuoteCode, lazyQuoteOuter), "`$x$\nis inline code`");
+
+  // Mid-paragraph non-interrupting ordered list numbers (2., 10.) do not split inline code spans
+  const noBoundaryNoList: SelectionRules = { ...noBoundaryRules, list: false };
+  const nonInterruptingTwo = "The steps are `first\n2. $x$ second` done.";
+  // Must not treat $x$ as LaTeX math (even with allRules)
+  assert.notEqual(
+    selected(nonInterruptingTwo, expandSelection(nonInterruptingTwo, at(nonInterruptingTwo, "x"), allRules)),
+    "$x$"
+  );
+  const nonInterruptingTwoInner = expandSelection(
+    nonInterruptingTwo,
+    at(nonInterruptingTwo, "x"),
+    noBoundaryNoList
+  );
+  const nonInterruptingTwoOuter = expandSelection(
+    nonInterruptingTwo,
+    { anchor: nonInterruptingTwoInner.from, head: nonInterruptingTwoInner.to },
+    noBoundaryNoList
+  );
+  assert.equal(selected(nonInterruptingTwo, nonInterruptingTwoInner), "first\n2. $x$ second");
+  assert.equal(selected(nonInterruptingTwo, nonInterruptingTwoOuter), "`first\n2. $x$ second`");
+
+  const nonInterruptingTen = "The steps are `first\n10. $x$ second` done.";
+  assert.notEqual(
+    selected(nonInterruptingTen, expandSelection(nonInterruptingTen, at(nonInterruptingTen, "x"), allRules)),
+    "$x$"
+  );
+  const nonInterruptingTenInner = expandSelection(
+    nonInterruptingTen,
+    at(nonInterruptingTen, "first"),
+    allRules
+  );
+  const nonInterruptingTenOuter = expandSelection(
+    nonInterruptingTen,
+    { anchor: nonInterruptingTenInner.from, head: nonInterruptingTenInner.to },
+    allRules
+  );
+  assert.equal(selected(nonInterruptingTen, nonInterruptingTenInner), "first\n10. $x$ second");
+  assert.equal(selected(nonInterruptingTen, nonInterruptingTenOuter), "`first\n10. $x$ second`");
+
+  // Ordered list sibling items still flush at item boundaries
+  const orderedListBoundary = "1. `foo\n2. bar $x$ and `y`";
+  assert.equal(
+    selected(orderedListBoundary, expandSelection(orderedListBoundary, at(orderedListBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(
+      orderedListBoundary,
+      expandSelection(orderedListBoundary, at(orderedListBoundary, "y"), listBoundaryNoList)
+    ),
+    "`y`"
+  );
+
+  const orderedListFromTwo = "2. `foo\n3. bar $x$ and `y`";
+  assert.equal(
+    selected(orderedListFromTwo, expandSelection(orderedListFromTwo, at(orderedListFromTwo, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(
+      orderedListFromTwo,
+      expandSelection(orderedListFromTwo, at(orderedListFromTwo, "y"), listBoundaryNoList)
+    ),
+    "`y`"
+  );
+
+  // Interrupting unordered and 1. list items flush an unclosed backtick from a preceding paragraph
+  const paraToBullet = "para `a\n- item $x$ and `b`";
+  assert.equal(
+    selected(paraToBullet, expandSelection(paraToBullet, at(paraToBullet, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(paraToBullet, expandSelection(paraToBullet, at(paraToBullet, "b"), listBoundaryNoList)),
+    "`b`"
+  );
+
+  // CRLF thematic breaks (*** and ___) flush preceding unclosed backticks
+  const crlfAsterisks = "Head `a\r\n***\r\npara *em* and $x$ with `b";
+  assert.equal(
+    selected(crlfAsterisks, expandSelection(crlfAsterisks, at(crlfAsterisks, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(crlfAsterisks, expandSelection(crlfAsterisks, at(crlfAsterisks, "em"), allRules)),
+    "*em*"
+  );
+
+  const crlfUnderscores = "Head `a\r\n___\r\npara *em* and $x$ with `b";
+  assert.equal(
+    selected(crlfUnderscores, expandSelection(crlfUnderscores, at(crlfUnderscores, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(crlfUnderscores, expandSelection(crlfUnderscores, at(crlfUnderscores, "em"), allRules)),
+    "*em*"
+  );
+});
