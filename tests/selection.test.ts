@@ -231,6 +231,22 @@ test("skips Python hash comments with apostrophes and brackets when scanning cod
   const item = at(text, "item");
   const pair = expandSelection(text, item, allRules);
   assert.equal(selected(text, pair), "(item)");
+
+  const listWithCommentCloser = "```python\nvalues = [\n  1, # ]\n  2,\n]\n```";
+  const twoLine = expandSelection(listWithCommentCloser, at(listWithCommentCloser, "2"), allRules);
+  assert.equal(selected(listWithCommentCloser, twoLine), "  2,");
+  const listInner = expandSelection(
+    listWithCommentCloser,
+    { anchor: twoLine.from, head: twoLine.to },
+    allRules
+  );
+  assert.equal(selected(listWithCommentCloser, listInner), "\n  1, # ]\n  2,\n");
+  const listOuter = expandSelection(
+    listWithCommentCloser,
+    { anchor: listInner.from, head: listInner.to },
+    allRules
+  );
+  assert.equal(selected(listWithCommentCloser, listOuter), "[\n  1, # ]\n  2,\n]");
 });
 
 test("skips TypeScript line and block comments with unmatched brackets and backticks", () => {
@@ -255,6 +271,22 @@ test("skips SQL dash and block comments when scanning code pairs", () => {
   const arg = at(text, "arg");
   const pair = expandSelection(text, arg, allRules);
   assert.equal(selected(text, pair), "(arg)");
+
+  const exprWithCommentCloser = "```sql\nSELECT (\n  a -- )\n  + b\n)\n```";
+  const bLine = expandSelection(exprWithCommentCloser, at(exprWithCommentCloser, "b"), allRules);
+  assert.equal(selected(exprWithCommentCloser, bLine), "  + b");
+  const exprInner = expandSelection(
+    exprWithCommentCloser,
+    { anchor: bLine.from, head: bLine.to },
+    allRules
+  );
+  assert.equal(selected(exprWithCommentCloser, exprInner), "\n  a -- )\n  + b\n");
+  const exprOuter = expandSelection(
+    exprWithCommentCloser,
+    { anchor: exprInner.from, head: exprInner.to },
+    allRules
+  );
+  assert.equal(selected(exprWithCommentCloser, exprOuter), "(\n  a -- )\n  + b\n)");
 });
 
 test("does not let unclosed backticks swallow subsequent lines across languages", () => {
@@ -325,6 +357,131 @@ test("avoids false-positive comment skipping based on language syntax and string
 
   const unlabeled = "```\n// don't break (\n# also don't break (\nconst value = fn(arg);\n```";
   assert.equal(selected(unlabeled, expandSelection(unlabeled, at(unlabeled, "arg"), allRules)), "(arg)");
+});
+
+test("handles slash comments conservatively in CSS preprocessors, JS regexes, and unlabeled code blocks", () => {
+  const scssUrl = "```scss\n.x { background: url(https://cdn/a.png); color: rgb(arg); }\n```";
+  assert.equal(selected(scssUrl, expandSelection(scssUrl, at(scssUrl, "arg"), allRules)), "(arg)");
+
+  const lessProtocolRelative = "```less\n.x { background: url(//cdn/a.png); color: rgb(arg); }\n```";
+  assert.equal(
+    selected(lessProtocolRelative, expandSelection(lessProtocolRelative, at(lessProtocolRelative, "arg"), allRules)),
+    "(arg)"
+  );
+
+  const scssValidComment = "```scss\n.x {\n  // }\n  color: red; // }\n  background: rgb(arg);\n}\n```";
+  const scssPair = expandSelection(scssValidComment, at(scssValidComment, "arg"), allRules);
+  assert.equal(selected(scssValidComment, scssPair), "(arg)");
+  const scssLine = expandSelection(scssValidComment, { anchor: scssPair.from, head: scssPair.to }, allRules);
+  assert.equal(selected(scssValidComment, scssLine), "  background: rgb(arg);");
+  const scssBlockInner = expandSelection(scssValidComment, { anchor: scssLine.from, head: scssLine.to }, allRules);
+  assert.equal(selected(scssValidComment, scssBlockInner), "\n  // }\n  color: red; // }\n  background: rgb(arg);\n");
+  const scssBlockOuter = expandSelection(
+    scssValidComment,
+    { anchor: scssBlockInner.from, head: scssBlockInner.to },
+    allRules
+  );
+  assert.equal(selected(scssValidComment, scssBlockOuter), "{\n  // }\n  color: red; // }\n  background: rgb(arg);\n}");
+
+  const jsRegex = "```js\nconst re = /[//]/; const value = fn(arg);\n```";
+  assert.equal(selected(jsRegex, expandSelection(jsRegex, at(jsRegex, "arg"), allRules)), "(arg)");
+
+  const unlabeledFloorDiv = "```\nvalue = fn(a // b)\n```";
+  const unlabeledInner = expandSelection(unlabeledFloorDiv, at(unlabeledFloorDiv, "b"), allRules);
+  assert.equal(selected(unlabeledFloorDiv, unlabeledInner), "a // b");
+  assert.equal(
+    selected(
+      unlabeledFloorDiv,
+      expandSelection(unlabeledFloorDiv, { anchor: unlabeledInner.from, head: unlabeledInner.to }, allRules)
+    ),
+    "(a // b)"
+  );
+
+  const unlabeledLeadingSlash = "```\nfn(\n  // )\n  arg\n)\n```";
+  const argLine = expandSelection(unlabeledLeadingSlash, at(unlabeledLeadingSlash, "arg"), allRules);
+  assert.equal(selected(unlabeledLeadingSlash, argLine), "  arg");
+  const callInner = expandSelection(unlabeledLeadingSlash, { anchor: argLine.from, head: argLine.to }, allRules);
+  assert.equal(selected(unlabeledLeadingSlash, callInner), "\n  // )\n  arg\n");
+  const callOuter = expandSelection(unlabeledLeadingSlash, { anchor: callInner.from, head: callInner.to }, allRules);
+  assert.equal(selected(unlabeledLeadingSlash, callOuter), "(\n  // )\n  arg\n)");
+});
+
+test("applies language-aware hash comment rules for Bash, PHP, and YAML", () => {
+  const bashParamLen = "```bash\necho ${#var} && echo (arg)\n```";
+  const bashVarInner = expandSelection(bashParamLen, at(bashParamLen, "var"), allRules);
+  assert.equal(selected(bashParamLen, bashVarInner), "#var");
+  const bashVarOuter = expandSelection(bashParamLen, { anchor: bashVarInner.from, head: bashVarInner.to }, allRules);
+  assert.equal(selected(bashParamLen, bashVarOuter), "{#var}");
+  assert.equal(selected(bashParamLen, expandSelection(bashParamLen, at(bashParamLen, "arg"), allRules)), "(arg)");
+
+  const bashValidComment = "```bash\nitems=(\n  one # )\n  two;# )\n)\n```";
+  const bashTwoLine = expandSelection(bashValidComment, at(bashValidComment, "two"), allRules);
+  assert.equal(selected(bashValidComment, bashTwoLine), "  two;# )");
+  const bashArrayInner = expandSelection(
+    bashValidComment,
+    { anchor: bashTwoLine.from, head: bashTwoLine.to },
+    allRules
+  );
+  assert.equal(selected(bashValidComment, bashArrayInner), "\n  one # )\n  two;# )\n");
+  const bashArrayOuter = expandSelection(
+    bashValidComment,
+    { anchor: bashArrayInner.from, head: bashArrayInner.to },
+    allRules
+  );
+  assert.equal(selected(bashValidComment, bashArrayOuter), "(\n  one # )\n  two;# )\n)");
+
+  const phpAttr = "```php\n#[Route('/x')]\nfunction run($arg) { return ($arg); }\n```";
+  const phpQuoted = expandSelection(phpAttr, at(phpAttr, "/x"), allRules);
+  assert.equal(selected(phpAttr, phpQuoted), "'/x'");
+  const phpCall = expandSelection(phpAttr, { anchor: phpQuoted.from, head: phpQuoted.to }, allRules);
+  assert.equal(selected(phpAttr, phpCall), "('/x')");
+  const phpAttrInner = expandSelection(phpAttr, { anchor: phpCall.from, head: phpCall.to }, allRules);
+  assert.equal(selected(phpAttr, phpAttrInner), "Route('/x')");
+  const phpAttrOuter = expandSelection(phpAttr, { anchor: phpAttrInner.from, head: phpAttrInner.to }, allRules);
+  assert.equal(selected(phpAttr, phpAttrOuter), "[Route('/x')]");
+
+  const phpValidComment = "```php\n$items = [\n  1, # ]\n  2,\n];\n```";
+  const phpTwoLine = expandSelection(phpValidComment, at(phpValidComment, "2"), allRules);
+  assert.equal(selected(phpValidComment, phpTwoLine), "  2,");
+  const phpArrayInner = expandSelection(
+    phpValidComment,
+    { anchor: phpTwoLine.from, head: phpTwoLine.to },
+    allRules
+  );
+  assert.equal(selected(phpValidComment, phpArrayInner), "\n  1, # ]\n  2,\n");
+  const phpArrayOuter = expandSelection(
+    phpValidComment,
+    { anchor: phpArrayInner.from, head: phpArrayInner.to },
+    allRules
+  );
+  assert.equal(selected(phpValidComment, phpArrayOuter), "[\n  1, # ]\n  2,\n]");
+
+  const yamlUrl = "```yaml\nurls: [https://a/#x, https://b]\n```";
+  const yamlInner = expandSelection(yamlUrl, at(yamlUrl, "https://b"), allRules);
+  assert.equal(selected(yamlUrl, yamlInner), "https://a/#x, https://b");
+  const yamlOuter = expandSelection(yamlUrl, { anchor: yamlInner.from, head: yamlInner.to }, allRules);
+  assert.equal(selected(yamlUrl, yamlOuter), "[https://a/#x, https://b]");
+
+  const yamlValidComment = "```yaml\nitems: [\n  one, # ]\n  two\n]\n```";
+  const yamlTwoLine = expandSelection(yamlValidComment, at(yamlValidComment, "two"), allRules);
+  assert.equal(selected(yamlValidComment, yamlTwoLine), "  two");
+  const yamlListInner = expandSelection(
+    yamlValidComment,
+    { anchor: yamlTwoLine.from, head: yamlTwoLine.to },
+    allRules
+  );
+  assert.equal(selected(yamlValidComment, yamlListInner), "\n  one, # ]\n  two\n");
+  const yamlListOuter = expandSelection(
+    yamlValidComment,
+    { anchor: yamlListInner.from, head: yamlListInner.to },
+    allRules
+  );
+  assert.equal(selected(yamlValidComment, yamlListOuter), "[\n  one, # ]\n  two\n]");
+});
+
+test("handles repeated unclosed block comments without breaking subsequent pairs", () => {
+  const manyUnclosed = "```ts\n" + "/* ".repeat(3000) + "\nconst value = fn(arg);\n```";
+  assert.equal(selected(manyUnclosed, expandSelection(manyUnclosed, at(manyUnclosed, "arg"), allRules)), "(arg)");
 });
 
 test("expands prose under headings through pair, line, paragraph, then section", () => {

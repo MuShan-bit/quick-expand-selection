@@ -981,42 +981,136 @@ const MULTILINE_BACKTICK_LANGUAGES = new Set([
   "golang"
 ]);
 
+const CSS_PREPROCESSOR_LANGUAGES = new Set(["scss", "sass", "less", "stylus"]);
+
+const SHELL_HASH_COMMENT_LANGUAGES = new Set([
+  "sh",
+  "bash",
+  "zsh",
+  "shell",
+  "fish",
+  "ksh",
+  "dash",
+  "ash",
+  "console",
+  "shellsession"
+]);
+
+const WHITESPACE_HASH_COMMENT_LANGUAGES = new Set([
+  "yml",
+  "yaml",
+  "ini",
+  "cfg",
+  "conf",
+  "properties",
+  "editorconfig",
+  "nginx",
+  "apache"
+]);
+
 const RAW_BACKTICK_LANGUAGES = new Set(["go", "golang"]);
+
+type HashCommentMode = "none" | "any" | "shell" | "php" | "whitespace-or-line-start" | "leading";
 
 interface CodeLanguageSyntax {
   slashLineComment: boolean;
+  leadingSlashLineComment: boolean;
+  cssPreprocessorSlashComment: boolean;
   blockComment: boolean;
-  hashLineComment: boolean;
-  leadingHashLineComment: boolean;
+  hashCommentMode: HashCommentMode;
   dashLineComment: boolean;
   multilineBacktick: boolean;
   allowBacktickEscape: boolean;
 }
 
+function getHashCommentMode(normalized: string, isEmpty: boolean): HashCommentMode {
+  if (isEmpty) return "leading";
+  if (normalized === "php") return "php";
+  if (SHELL_HASH_COMMENT_LANGUAGES.has(normalized)) return "shell";
+  if (WHITESPACE_HASH_COMMENT_LANGUAGES.has(normalized)) return "whitespace-or-line-start";
+  if (HASH_COMMENT_LANGUAGES.has(normalized)) return "any";
+  return "none";
+}
+
 function getCodeLanguageSyntax(language: string): CodeLanguageSyntax {
   const normalized = language.trim().toLowerCase();
   const isEmpty = normalized === "";
-  const slashLineComment = isEmpty || SLASH_LINE_COMMENT_LANGUAGES.has(normalized);
+  const slashLineComment = SLASH_LINE_COMMENT_LANGUAGES.has(normalized);
   return {
     slashLineComment,
-    blockComment: slashLineComment || BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized),
-    hashLineComment: HASH_COMMENT_LANGUAGES.has(normalized),
-    leadingHashLineComment: isEmpty,
+    leadingSlashLineComment: isEmpty,
+    cssPreprocessorSlashComment: CSS_PREPROCESSOR_LANGUAGES.has(normalized),
+    blockComment: isEmpty || slashLineComment || BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized),
+    hashCommentMode: getHashCommentMode(normalized, isEmpty),
     dashLineComment: DASH_COMMENT_LANGUAGES.has(normalized),
     multilineBacktick: MULTILINE_BACKTICK_LANGUAGES.has(normalized),
     allowBacktickEscape: !RAW_BACKTICK_LANGUAGES.has(normalized)
   };
 }
 
-function isLeadingHashComment(text: string, index: number, scopeFrom: number, scopeTo: number): boolean {
+function isAtLineStart(text: string, index: number, scopeFrom: number): boolean {
   for (let cursor = index - 1; cursor >= scopeFrom; cursor -= 1) {
     const previous = text[cursor];
-    if (previous === "\n") break;
+    if (previous === "\n") return true;
     if (!isInlineWhitespace(previous)) return false;
   }
+  return true;
+}
+
+function isSlashLineComment(
+  text: string,
+  index: number,
+  scopeFrom: number,
+  syntax: CodeLanguageSyntax
+): boolean {
+  if (!syntax.slashLineComment) {
+    return syntax.leadingSlashLineComment && isAtLineStart(text, index, scopeFrom);
+  }
+  if (index === scopeFrom) return true;
+  const previous = text[index - 1];
+  if (syntax.cssPreprocessorSlashComment) {
+    return isWhitespace(previous) || previous === ";" || previous === "{" || previous === "}";
+  }
+  return previous !== ":" && previous !== "[";
+}
+
+function isLeadingHashComment(text: string, index: number, scopeFrom: number, scopeTo: number): boolean {
+  if (!isAtLineStart(text, index, scopeFrom)) return false;
   if (index + 1 >= scopeTo) return true;
   const next = text[index + 1];
   return next === "\n" || isInlineWhitespace(next);
+}
+
+function isHashLineComment(
+  text: string,
+  index: number,
+  scopeFrom: number,
+  scopeTo: number,
+  syntax: CodeLanguageSyntax
+): boolean {
+  switch (syntax.hashCommentMode) {
+    case "any":
+      return true;
+    case "leading":
+      return isLeadingHashComment(text, index, scopeFrom, scopeTo);
+    case "php":
+      return index + 1 >= scopeTo || text[index + 1] !== "[";
+    case "shell": {
+      if (index === scopeFrom) return true;
+      const previous = text[index - 1];
+      return (
+        isWhitespace(previous) ||
+        previous === ";" ||
+        previous === "&" ||
+        previous === "|" ||
+        previous === "("
+      );
+    }
+    case "whitespace-or-line-start":
+      return index === scopeFrom || isWhitespace(text[index - 1]);
+    case "none":
+      return false;
+  }
 }
 
 function skipToLineEnd(text: string, from: number, scopeTo: number): number {
@@ -1054,6 +1148,8 @@ function addCodePairRanges(
   const syntax = getCodeLanguageSyntax(language);
   let activeQuote: "\"" | "'" | null = null;
   let quoteStart = -1;
+  let hasBlockCommentClose = true;
+  let hasMultilineBacktickClose = true;
 
   for (let index = scope.from; index < scope.to; index += 1) {
     const character = text[index];
@@ -1074,24 +1170,32 @@ function addCodePairRanges(
 
     if (isEscaped(text, index)) continue;
 
-    if (syntax.slashLineComment && character === "/" && index + 1 < scope.to && text[index + 1] === "/") {
+    if (
+      character === "/" &&
+      index + 1 < scope.to &&
+      text[index + 1] === "/" &&
+      isSlashLineComment(text, index, scope.from, syntax)
+    ) {
       index = skipToLineEnd(text, index + 2, scope.to);
       continue;
     }
 
-    if (syntax.blockComment && character === "/" && index + 1 < scope.to && text[index + 1] === "*") {
+    if (
+      syntax.blockComment &&
+      hasBlockCommentClose &&
+      character === "/" &&
+      index + 1 < scope.to &&
+      text[index + 1] === "*"
+    ) {
       const closeComment = text.indexOf("*/", index + 2);
       if (closeComment !== -1 && closeComment + 2 <= scope.to) {
         index = closeComment + 1;
         continue;
       }
+      hasBlockCommentClose = false;
     }
 
-    if (
-      character === "#" &&
-      (syntax.hashLineComment ||
-        (syntax.leadingHashLineComment && isLeadingHashComment(text, index, scope.from, scope.to)))
-    ) {
+    if (character === "#" && isHashLineComment(text, index, scope.from, scope.to, syntax)) {
       index = skipToLineEnd(text, index + 1, scope.to);
       continue;
     }
@@ -1107,6 +1211,9 @@ function addCodePairRanges(
     }
 
     if (character === "`") {
+      if (syntax.multilineBacktick && !hasMultilineBacktickClose) {
+        continue;
+      }
       const searchLimit = syntax.multilineBacktick
         ? scope.to
         : Math.min(scope.to, lineEnd(text, index));
@@ -1119,6 +1226,8 @@ function addCodePairRanges(
       if (closeBacktick !== -1) {
         pushPairWithInner(ranges, index, index + 1, closeBacktick, closeBacktick + 1, range);
         index = closeBacktick;
+      } else if (syntax.multilineBacktick) {
+        hasMultilineBacktickClose = false;
       }
       continue;
     }
