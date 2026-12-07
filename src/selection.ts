@@ -38,10 +38,14 @@ const WHITESPACE = /\s/u;
 const WORD = /[\p{L}\p{M}\p{N}_]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const LIST_MARKER = /^(\s*)(?:(?:[-+*]|\d+[.)])\s+)/u;
+const INTERRUPTING_LIST_MARKER = /^\s*(?:[-+*]|1[.)])\s+\S/u;
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
 const FRONTMATTER_OPEN = /^---\s*$/u;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
+const ATX_HEADING_LINE = /^\s{0,3}(#{1,6})(?:\s+|$)/u;
+const BLOCKQUOTE_PREFIX = /^\s{0,3}>[ \t]?/u;
+const THEMATIC_OR_SETEXT_LINE = /^\s{0,3}(?:=+\s*|-+\s*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 const LATEX_BLOCK_START = /^\s*\\(?:begin\{([^}]+)\}|\[)/u;
 const LATEX_BLOCK_END = /^\s*\\(?:end\{([^}]+)\}|\])/u;
 
@@ -154,11 +158,19 @@ interface FrontmatterContext {
   endLine: number;
 }
 
+interface InlineCodeSpan {
+  from: number;
+  to: number;
+  contentFrom: number;
+  contentTo: number;
+}
+
 interface DocumentContext {
   text: string;
   lines: LineInfo[];
   fences: FenceContext[];
   frontmatter: FrontmatterContext | null;
+  inlineCodeSpans: InlineCodeSpan[];
 }
 
 function parseFrontmatter(lines: LineInfo[], textLength: number): FrontmatterContext | null {
@@ -238,7 +250,8 @@ function createDocumentContext(text: string): DocumentContext {
   const lines = getLines(text);
   const fences = parseFenceContexts(lines, text.length);
   const frontmatter = parseFrontmatter(lines, text.length);
-  return { text, lines, fences, frontmatter };
+  const inlineCodeSpans = parseDocumentInlineCodeSpans(text, lines, fences, frontmatter);
+  return { text, lines, fences, frontmatter, inlineCodeSpans };
 }
 
 function isLineInsideFrontmatter(frontmatter: FrontmatterContext | null, lineIndex: number): boolean {
@@ -249,12 +262,205 @@ function isLineInsideFence(fences: FenceContext[], lineIndex: number): boolean {
   return fences.some((fence) => lineIndex >= fence.startLine && lineIndex <= fence.endLine);
 }
 
-function rangeOverlapsFence(fences: FenceContext[], range: TextRange): boolean {
-  return fences.some((fence) => range.from < fence.range.to && range.to > fence.range.from);
+function rangeOverlapsFence(fences: readonly FenceContext[], target: TextRange): boolean {
+  return fences.some((fence) => target.from < fence.range.to && target.to > fence.range.from);
+}
+
+function maskRanges(text: string, ranges: readonly TextRange[]): string {
+  if (ranges.length === 0) return text;
+  const sorted = [...ranges].sort((left, right) => left.from - right.from || left.to - right.to);
+  const chunks: string[] = [];
+  let cursor = 0;
+
+  for (const range of sorted) {
+    const start = Math.max(cursor, clamp(range.from, 0, text.length));
+    const end = Math.max(start, clamp(range.to, 0, text.length));
+    if (start > cursor) {
+      chunks.push(text.slice(cursor, start));
+    }
+    if (end > start) {
+      chunks.push(text.slice(start, end).replace(/[^\n]/g, " "));
+    }
+    cursor = Math.max(cursor, end);
+  }
+
+  if (cursor < text.length) {
+    chunks.push(text.slice(cursor));
+  }
+  return chunks.join("");
+}
+
+// Per CommonMark, opening backticks respect backslash escaping (isEscaped),
+// whereas backslashes inside inline code spans are literal and do not escape closing backticks.
+function findInlineCodeSpansInRange(text: string, start: number, end: number): InlineCodeSpan[] {
+  const spans: InlineCodeSpan[] = [];
+  let index = start;
+
+  while (index < end) {
+    if (text[index] !== "`" || isEscaped(text, index)) {
+      index += 1;
+      continue;
+    }
+
+    let ticks = 1;
+    while (index + ticks < end && text[index + ticks] === "`") ticks += 1;
+
+    let search = index + ticks;
+    let close = -1;
+    while (search <= end - ticks) {
+      if (text[search] !== "`") {
+        search += 1;
+        continue;
+      }
+      let closeTicks = 1;
+      while (search + closeTicks < end && text[search + closeTicks] === "`") closeTicks += 1;
+      if (closeTicks === ticks) {
+        close = search;
+        break;
+      }
+      search += closeTicks;
+    }
+
+    if (close !== -1) {
+      spans.push({
+        from: index,
+        to: close + ticks,
+        contentFrom: index + ticks,
+        contentTo: close
+      });
+      index = close + ticks;
+      continue;
+    }
+
+    index += ticks;
+  }
+
+  return spans;
+}
+
+function stripBlockquoteMarkers(lineText: string): { quoteDepth: number; innerText: string } {
+  let quoteDepth = 0;
+  let innerText = lineText;
+  while (true) {
+    const match = innerText.match(BLOCKQUOTE_PREFIX);
+    if (!match) break;
+    quoteDepth += 1;
+    innerText = innerText.slice(match[0].length);
+  }
+  return { quoteDepth, innerText };
+}
+
+function collectInlineCodeSpans(
+  text: string,
+  lines: readonly LineInfo[],
+  shouldSkipLine?: (index: number) => boolean
+): InlineCodeSpan[] {
+  const spans: InlineCodeSpan[] = [];
+  let runStart: number | null = null;
+  let runEnd = 0;
+  let currentQuoteDepth = 0;
+  let inListRun = false;
+
+  const flushRun = (): void => {
+    if (runStart !== null) {
+      spans.push(...findInlineCodeSpansInRange(text, runStart, runEnd));
+      runStart = null;
+    }
+    inListRun = false;
+  };
+
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const lineText = line.text.endsWith("\r") ? line.text.slice(0, -1) : line.text;
+    if (shouldSkipLine?.(index) || isBlankLine(lineText)) {
+      flushRun();
+      currentQuoteDepth = 0;
+      continue;
+    }
+
+    const isAtLineStart = line.start === 0 || text[line.start - 1] === "\n";
+    if (!isAtLineStart) {
+      if (runStart === null) runStart = line.start;
+      runEnd = line.end;
+      continue;
+    }
+
+    const { quoteDepth, innerText } = stripBlockquoteMarkers(lineText);
+    if (runStart === null) {
+      currentQuoteDepth = quoteDepth;
+    } else if (quoteDepth > currentQuoteDepth) {
+      flushRun();
+      currentQuoteDepth = quoteDepth;
+    }
+
+    if (isBlankLine(innerText) || THEMATIC_OR_SETEXT_LINE.test(innerText)) {
+      flushRun();
+      currentQuoteDepth = quoteDepth;
+      continue;
+    }
+
+    if (ATX_HEADING_LINE.test(innerText)) {
+      flushRun();
+      currentQuoteDepth = quoteDepth;
+      spans.push(...findInlineCodeSpansInRange(text, line.start, line.end));
+      continue;
+    }
+
+    const startsListItem =
+      runStart === null || inListRun
+        ? LIST_MARKER.test(innerText)
+        : INTERRUPTING_LIST_MARKER.test(innerText);
+    if (startsListItem) {
+      flushRun();
+      currentQuoteDepth = quoteDepth;
+      runStart = line.start;
+      runEnd = line.end;
+      inListRun = true;
+      continue;
+    }
+
+    if (runStart === null) runStart = line.start;
+    runEnd = line.end;
+  }
+
+  flushRun();
+  return spans;
+}
+
+function findInlineCodeSpansInScope(text: string, scope: TextRange): InlineCodeSpan[] {
+  const lines: LineInfo[] = [];
+  let lineStartOffset = scope.from;
+
+  while (lineStartOffset < scope.to) {
+    const newlineIndex = text.indexOf("\n", lineStartOffset);
+    const lineEndOffset = newlineIndex === -1 || newlineIndex > scope.to ? scope.to : newlineIndex;
+    lines.push({
+      start: lineStartOffset,
+      end: lineEndOffset,
+      text: text.slice(lineStartOffset, lineEndOffset)
+    });
+    if (newlineIndex === -1 || newlineIndex >= scope.to) break;
+    lineStartOffset = newlineIndex + 1;
+  }
+
+  return collectInlineCodeSpans(text, lines);
+}
+
+function parseDocumentInlineCodeSpans(
+  text: string,
+  lines: LineInfo[],
+  fences: FenceContext[],
+  frontmatter: FrontmatterContext | null
+): InlineCodeSpan[] {
+  return collectInlineCodeSpans(
+    text,
+    lines,
+    (index) => isLineInsideFence(fences, index) || isLineInsideFrontmatter(frontmatter, index)
+  );
 }
 
 function parseLatexRanges(context: DocumentContext): TextRange[] {
-  const { text, lines, fences } = context;
+  const { text, lines, fences, inlineCodeSpans } = context;
   const ranges: TextRange[] = [];
   const stack: Array<{ start: number; environment: string | null }> = [];
 
@@ -281,9 +487,18 @@ function parseLatexRanges(context: DocumentContext): TextRange[] {
     if (opening) ranges.push({ from: opening.start, to: text.length });
   }
 
+  // Mask fenced code blocks and inline code spans to spaces so `$` / `$$` inside
+  // code cannot act as LaTeX delimiters. Only reject candidates that overlap a
+  // fenced code block so real math containing backticks (e.g. `$a `b` c$`) still matches.
+  const excludedRanges: TextRange[] = [
+    ...fences.map((fence) => fence.range),
+    ...inlineCodeSpans
+  ];
+  const maskedText = maskRanges(text, excludedRanges);
+
   const inlinePattern =
     /\$\$[\s\S]*?\$\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
-  for (const match of text.matchAll(inlinePattern)) {
+  for (const match of maskedText.matchAll(inlinePattern)) {
     const from = match.index ?? 0;
     const candidate = { from, to: from + match[0].length };
     if (rangeOverlapsFence(fences, candidate)) continue;
@@ -342,7 +557,7 @@ function headingLevelAt(context: DocumentContext, index: number): number | null 
   if (index < 0 || index >= context.lines.length) return null;
   if (isLineInsideFence(context.fences, index)) return null;
   if (isLineInsideFrontmatter(context.frontmatter, index)) return null;
-  const match = context.lines[index].text.match(/^\s{0,3}(#{1,6})(?:\s+|$)/u);
+  const match = context.lines[index].text.match(ATX_HEADING_LINE);
   return match ? match[1].length : null;
 }
 
@@ -609,11 +824,25 @@ const ASYMMETRIC_CLOSING_TO_OPENING: Record<string, string> = {
   "’": "‘"
 };
 
-function addAsymmetricPairRanges(text: string, scope: TextRange, range: TextRange): TextRange[] {
+function addAsymmetricPairRanges(
+  text: string,
+  scope: TextRange,
+  range: TextRange,
+  skippedSpans: readonly TextRange[] = []
+): TextRange[] {
   const ranges: TextRange[] = [];
   const stack: Array<{ opening: string; index: number }> = [];
+  let spanIndex = 0;
 
   for (let index = scope.from; index < scope.to; index += 1) {
+    while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= index) {
+      spanIndex += 1;
+    }
+    if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= index) {
+      index = skippedSpans[spanIndex].to - 1;
+      spanIndex += 1;
+      continue;
+    }
     if (isEscaped(text, index)) continue;
     const character = text[index];
     if (ASYMMETRIC_OPENERS.has(character)) {
@@ -660,10 +889,17 @@ function addAsymmetricPairRanges(text: string, scope: TextRange, range: TextRang
   return ranges;
 }
 
-function addInlineMarkdownDelimiterRanges(text: string, scope: TextRange, range: TextRange): TextRange[] {
+function addInlineMarkdownDelimiterRanges(
+  text: string,
+  scope: TextRange,
+  range: TextRange,
+  skippedSpans: readonly TextRange[] = [],
+  skipListMarker = true
+): TextRange[] {
   const ranges: TextRange[] = [];
   const scopeText = text.slice(scope.from, scope.to);
   const lines = getLines(scopeText);
+  let lineSpanStart = 0;
 
   for (const line of lines) {
     const lineAbsStart = scope.from + line.start;
@@ -671,39 +907,12 @@ function addInlineMarkdownDelimiterRanges(text: string, scope: TextRange, range:
     if (range.to < lineAbsStart || range.from > lineAbsEnd) continue;
 
     // Skip leading list marker so "* item" does not act as an italic delimiter
-    const listInfo = getListInfo(line.text);
+    const listInfo = skipListMarker ? getListInfo(line.text) : null;
     const contentOffset = listInfo ? listInfo.contentStart : 0;
     const startIdx = lineAbsStart + contentOffset;
 
-    // Inline code spans (`...`, ``...``)
-    let index = startIdx;
-    while (index < lineAbsEnd) {
-      if (text[index] === "`" && !isEscaped(text, index)) {
-        let ticks = 1;
-        while (index + ticks < lineAbsEnd && text[index + ticks] === "`") ticks += 1;
-        const marker = "`".repeat(ticks);
-        let search = index + ticks;
-        let close = -1;
-        while (search <= lineAbsEnd - ticks) {
-          if (text.startsWith(marker, search) && !isEscaped(text, search)) {
-            const beforeOk = search === 0 || text[search - 1] !== "`";
-            const afterOk = search + ticks >= lineAbsEnd || text[search + ticks] !== "`";
-            if (beforeOk && afterOk) {
-              close = search;
-              break;
-            }
-          }
-          search += 1;
-        }
-        if (close !== -1) {
-          pushPairWithInner(ranges, index, index + ticks, close, close + ticks, range);
-          index = close + ticks;
-          continue;
-        }
-        index += ticks;
-        continue;
-      }
-      index += 1;
+    while (lineSpanStart < skippedSpans.length && skippedSpans[lineSpanStart].to <= startIdx) {
+      lineSpanStart += 1;
     }
 
     // Emphasis / highlight / strikethrough delimiters (longest first)
@@ -712,7 +921,16 @@ function addInlineMarkdownDelimiterRanges(text: string, scope: TextRange, range:
       const len = delimiter.length;
       const ch = delimiter[0];
       let open = -1;
+      let spanIndex = lineSpanStart;
       for (let pos = startIdx; pos <= lineAbsEnd - len; pos += 1) {
+        while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= pos) {
+          spanIndex += 1;
+        }
+        if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= pos) {
+          pos = skippedSpans[spanIndex].to - 1;
+          spanIndex += 1;
+          continue;
+        }
         if (!text.startsWith(delimiter, pos) || isEscaped(text, pos)) continue;
         // Require exact run length so "**" is not also matched as two "*"
         if (pos > startIdx && text[pos - 1] === ch) continue;
@@ -748,7 +966,16 @@ function addInlineMarkdownDelimiterRanges(text: string, scope: TextRange, range:
     // Straight quotes on the same line, ignoring apostrophes like don't
     for (const quote of ["\"", "'"]) {
       let open = -1;
+      let spanIndex = lineSpanStart;
       for (let pos = startIdx; pos < lineAbsEnd; pos += 1) {
+        while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= pos) {
+          spanIndex += 1;
+        }
+        if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= pos) {
+          pos = skippedSpans[spanIndex].to - 1;
+          spanIndex += 1;
+          continue;
+        }
         if (text[pos] !== quote || isEscaped(text, pos)) continue;
         if (
           quote === "'" &&
@@ -776,12 +1003,35 @@ function addSurroundingPairRanges(
   text: string,
   range: TextRange,
   includeMarkdownDelimiters = true,
-  scope: TextRange = { from: 0, to: text.length }
+  scope: TextRange = { from: 0, to: text.length },
+  skipListMarker = true,
+  includeInlineCode = true
 ): TextRange[] {
-  const ranges = addAsymmetricPairRanges(text, scope, range);
-  if (includeMarkdownDelimiters) {
-    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range));
+  if (!includeMarkdownDelimiters) {
+    return sortRangesInnermostFirst(addAsymmetricPairRanges(text, scope, range));
   }
+
+  const inlineCodeSpans = includeInlineCode ? findInlineCodeSpansInScope(text, scope) : [];
+  const ranges = addAsymmetricPairRanges(text, scope, range, inlineCodeSpans);
+  ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, inlineCodeSpans, skipListMarker));
+
+  for (const span of inlineCodeSpans) {
+    pushPairWithInner(ranges, span.from, span.contentFrom, span.contentTo, span.to, range);
+  }
+
+  const containingInlineCode = inlineCodeSpans.find((span) =>
+    rangeContains({ from: span.contentFrom, to: span.contentTo }, range)
+  );
+  if (containingInlineCode) {
+    const contentScope = {
+      from: containingInlineCode.contentFrom,
+      to: containingInlineCode.contentTo
+    };
+    if (contentScope.from < contentScope.to) {
+      ranges.push(...addSurroundingPairRanges(text, range, true, contentScope, false, false));
+    }
+  }
+
   return sortRangesInnermostFirst(ranges);
 }
 
