@@ -258,28 +258,39 @@ interface LatexStackEntry {
   environment: string | null;
 }
 
+// For multi-line LaTeX blocks, strip only the delimiter-line newlines while preserving
+// line indentation and internal blank lines (consistent with FenceContext.contentRange).
+// For single-line LaTeX forms, trim inline whitespace adjacent to the delimiters.
 function getLatexInnerRange(text: string, openEnd: number, closeStart: number): TextRange | null {
   if (openEnd >= closeStart) return null;
 
   let from = openEnd;
   let to = closeStart;
 
-  const leadingNewline = text.slice(from, to).match(/^[ \t]*\r?\n/u);
-  if (leadingNewline) {
-    from += leadingNewline[0].length;
+  let lead = from;
+  while (lead < to && isInlineWhitespace(text[lead])) lead += 1;
+  if (lead < to && text[lead] === "\r" && lead + 1 < to && text[lead + 1] === "\n") {
+    from = lead + 2;
+  } else if (lead < to && text[lead] === "\n") {
+    from = lead + 1;
   } else {
-    while (from < to && isInlineWhitespace(text[from] ?? "")) from += 1;
+    from = lead;
   }
 
-  const trailingNewline = text.slice(from, to).match(/\r?\n[ \t]*$/u);
-  if (trailingNewline) {
-    to -= trailingNewline[0].length;
+  let trail = to;
+  while (trail > from && isInlineWhitespace(text[trail - 1])) trail -= 1;
+  if (trail > from && text[trail - 1] === "\n") {
+    to = trail - 1;
+    if (to > from && text[to - 1] === "\r") to -= 1;
   } else {
-    while (to > from && isInlineWhitespace(text[to - 1] ?? "")) to -= 1;
+    to = trail;
   }
 
-  if (from >= to || /^\s*$/u.test(text.slice(from, to))) return null;
-  return { from, to };
+  if (from >= to) return null;
+  for (let index = from; index < to; index += 1) {
+    if (!isWhitespace(text[index])) return { from, to };
+  }
+  return null;
 }
 
 function pushLatexPair(
@@ -291,13 +302,14 @@ function pushLatexPair(
   closeEnd: number,
   target: TextRange
 ): void {
-  const inner = getLatexInnerRange(text, openEnd, closeStart);
-  if (inner) {
-    pushPairWithInner(ranges, openStart, inner.from, inner.to, closeEnd, target);
-    return;
-  }
   const outer = { from: openStart, to: closeEnd };
-  if (rangeContains(outer, target)) ranges.push(outer);
+  if (!rangeContains(outer, target)) return;
+
+  const inner = getLatexInnerRange(text, openEnd, closeStart);
+  if (inner && rangeContains(inner, target)) {
+    ranges.push(inner);
+  }
+  ranges.push(outer);
 }
 
 function parseLatexRanges(context: DocumentContext, target: TextRange): TextRange[] {

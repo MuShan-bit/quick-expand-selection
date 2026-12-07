@@ -278,6 +278,108 @@ test("ignores LaTeX delimiters inside fenced code blocks", () => {
   assert.equal(selected(text, para), "正文段落");
 });
 
+test("preserves line indentation and internal blank lines for multi-line LaTeX block inner ranges", () => {
+  const indented = "\\[\n  a + b\n\\]";
+  const indentedInner = expandSelection(indented, at(indented, "a"), allRules);
+  const indentedOuter = expandSelection(indented, { anchor: indentedInner.from, head: indentedInner.to }, allRules);
+  assert.equal(selected(indented, indentedInner), "  a + b");
+  assert.equal(selected(indented, indentedOuter), indented);
+
+  const indentedMultiline = "\\[\n  a + b\n\n  c + d\n\\]";
+  const multiInner = expandSelection(indentedMultiline, at(indentedMultiline, "a"), allRules);
+  const multiOuter = expandSelection(indentedMultiline, { anchor: multiInner.from, head: multiInner.to }, allRules);
+  assert.equal(selected(indentedMultiline, multiInner), "  a + b\n\n  c + d");
+  assert.equal(selected(indentedMultiline, multiOuter), indentedMultiline);
+});
+
+test("handles unclosed LaTeX blocks extending to EOF without swallowing fenced code blocks", () => {
+  const unclosedEnv = "前文\n\n\\begin{equation}\nx + y";
+  const envInner = expandSelection(unclosedEnv, at(unclosedEnv, "x"), allRules);
+  const envOuter = expandSelection(unclosedEnv, { anchor: envInner.from, head: envInner.to }, allRules);
+  assert.equal(selected(unclosedEnv, envInner), "x + y");
+  assert.equal(selected(unclosedEnv, envOuter), "\\begin{equation}\nx + y");
+
+  const unclosedBracket = "前文\n\n\\[\nx + y";
+  const bracketInner = expandSelection(unclosedBracket, at(unclosedBracket, "x"), allRules);
+  const bracketOuter = expandSelection(unclosedBracket, { anchor: bracketInner.from, head: bracketInner.to }, allRules);
+  assert.equal(selected(unclosedBracket, bracketInner), "x + y");
+  assert.equal(selected(unclosedBracket, bracketOuter), "\\[\nx + y");
+
+  const unclosedBeforeFence = "\\begin{equation}\nx + y\n\n```ts\nconst val = 1;\n```";
+  const beforeFenceLine = expandSelection(unclosedBeforeFence, at(unclosedBeforeFence, "x + y"), allRules);
+  assert.equal(selected(unclosedBeforeFence, beforeFenceLine), "\\begin{equation}\nx + y");
+
+  const codeLine = expandSelection(unclosedBeforeFence, at(unclosedBeforeFence, "val"), allRules);
+  const codeFence = expandSelection(unclosedBeforeFence, { anchor: codeLine.from, head: codeLine.to }, allRules);
+  assert.equal(selected(unclosedBeforeFence, codeLine), "const val = 1;");
+  assert.equal(selected(unclosedBeforeFence, codeFence), "```ts\nconst val = 1;\n```");
+});
+
+test("ignores unmatched LaTeX end tokens and cross-fence LaTeX brackets", () => {
+  const unmatchedEnd = "\\begin{equation}\nx + y\n\\end{aligned}\nz = 1\n\\end{equation}";
+  const inner = expandSelection(unmatchedEnd, at(unmatchedEnd, "x"), allRules);
+  const outer = expandSelection(unmatchedEnd, { anchor: inner.from, head: inner.to }, allRules);
+  assert.equal(selected(unmatchedEnd, inner), "x + y\n\\end{aligned}\nz = 1");
+  assert.equal(selected(unmatchedEnd, outer), unmatchedEnd);
+
+  const crossFence = "\\[\na + b\n\n```ts\nconst x = 1;\n```\n\nc + d\n\\]";
+  const beforeFence = expandSelection(crossFence, at(crossFence, "a + b"), allRules);
+  assert.equal(selected(crossFence, beforeFence), "\\[\na + b");
+
+  const codeLine = expandSelection(crossFence, at(crossFence, "x"), allRules);
+  const codeFence = expandSelection(crossFence, { anchor: codeLine.from, head: codeLine.to }, allRules);
+  assert.equal(selected(crossFence, codeLine), "const x = 1;");
+  assert.equal(selected(crossFence, codeFence), "```ts\nconst x = 1;\n```");
+});
+
+test("handles CRLF line endings in single-line and multi-line LaTeX blocks", () => {
+  const crlfSingle = "\\[ x + y \\]\r\n\r\n正文段落";
+  const singleInner = expandSelection(crlfSingle, at(crlfSingle, "x"), allRules);
+  const singleOuter = expandSelection(crlfSingle, { anchor: singleInner.from, head: singleInner.to }, allRules);
+  assert.equal(selected(crlfSingle, singleInner), "x + y");
+  assert.equal(selected(crlfSingle, singleOuter), "\\[ x + y \\]");
+
+  const crlfBracket = "\\[\r\n  x + y\r\n\\]";
+  const bracketInner = expandSelection(crlfBracket, at(crlfBracket, "x"), allRules);
+  const bracketOuter = expandSelection(crlfBracket, { anchor: bracketInner.from, head: bracketInner.to }, allRules);
+  assert.equal(selected(crlfBracket, bracketInner), "  x + y");
+  assert.equal(selected(crlfBracket, bracketOuter), crlfBracket);
+
+  const crlfDollar = "$$\r\nx + y\r\n$$";
+  const dollarInner = expandSelection(crlfDollar, at(crlfDollar, "x"), allRules);
+  const dollarOuter = expandSelection(crlfDollar, { anchor: dollarInner.from, head: dollarInner.to }, allRules);
+  assert.equal(selected(crlfDollar, dollarInner), "x + y");
+  assert.equal(selected(crlfDollar, dollarOuter), crlfDollar);
+});
+
+test("handles $$ edge cases adjacent to inline $ and escaped delimiters", () => {
+  const adjacent = "$$a + c$$ $b + d$";
+  const displayInner = expandSelection(adjacent, at(adjacent, "a"), allRules);
+  const displayOuter = expandSelection(adjacent, { anchor: displayInner.from, head: displayInner.to }, allRules);
+  assert.equal(selected(adjacent, displayInner), "a + c");
+  assert.equal(selected(adjacent, displayOuter), "$$a + c$$");
+
+  const inlineInner = expandSelection(adjacent, at(adjacent, "b"), allRules);
+  const inlineOuter = expandSelection(adjacent, { anchor: inlineInner.from, head: inlineInner.to }, allRules);
+  assert.equal(selected(adjacent, inlineInner), "b + d");
+  assert.equal(selected(adjacent, inlineOuter), "$b + d$");
+
+  const compact = "$$a$$ $b$";
+  assert.equal(selected(compact, expandSelection(compact, at(compact, "a"), allRules)), "$$a$$");
+  assert.equal(selected(compact, expandSelection(compact, at(compact, "b"), allRules)), "$b$");
+
+  const escapedOpen = "prefix \\$$a + b$$ suffix";
+  const fromA = expandSelection(escapedOpen, at(escapedOpen, "a"), allRules);
+  assert.notEqual(selected(escapedOpen, fromA), "a + b");
+  assert.notEqual(selected(escapedOpen, fromA), "$$a + b$$");
+
+  const escapedInside = "$$a \\$ b$$";
+  const escapedInner = expandSelection(escapedInside, at(escapedInside, "a"), allRules);
+  const escapedOuter = expandSelection(escapedInside, { anchor: escapedInner.from, head: escapedInner.to }, allRules);
+  assert.equal(selected(escapedInside, escapedInner), "a \\$ b");
+  assert.equal(selected(escapedInside, escapedOuter), escapedInside);
+});
+
 test("handles leading blank lines without lineStart overflow", () => {
   const text = "\nabc";
   const first = expandSelection(text, { anchor: 0, head: 0 }, allRules);
