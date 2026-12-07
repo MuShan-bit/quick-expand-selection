@@ -21,6 +21,8 @@ const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
 const FRONTMATTER_OPEN = /^---\s*$/u;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
 const ATX_HEADING_LINE = /^\s{0,3}(#{1,6})(?:\s+|$)/u;
+const BLOCKQUOTE_PREFIX = /^\s{0,3}>[ \t]?/u;
+const THEMATIC_OR_SETEXT_LINE = /^\s{0,3}(?:=+\s*|-+\s*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
 const LATEX_BLOCK_START = /^\s*\\(?:begin\{([^}]+)\}|\[)/u;
 const LATEX_BLOCK_END = /^\s*\\(?:end\{([^}]+)\}|\])/u;
 const wordSegmenter = (() => {
@@ -241,39 +243,23 @@ function findInlineCodeSpansInRange(text, start, end) {
     }
     return spans;
 }
-function findInlineCodeSpansInScope(text, scope) {
-    const spans = [];
-    let runStart = null;
-    let runEnd = scope.from;
-    let lineStartOffset = scope.from;
-    while (lineStartOffset < scope.to) {
-        const newlineIndex = text.indexOf("\n", lineStartOffset);
-        const lineEndOffset = newlineIndex === -1 || newlineIndex > scope.to ? scope.to : newlineIndex;
-        const lineText = text.slice(lineStartOffset, lineEndOffset);
-        if (isBlankLine(lineText)) {
-            if (runStart !== null) {
-                spans.push(...findInlineCodeSpansInRange(text, runStart, runEnd));
-                runStart = null;
-            }
-        }
-        else {
-            if (runStart === null)
-                runStart = lineStartOffset;
-            runEnd = lineEndOffset;
-        }
-        if (newlineIndex === -1 || newlineIndex >= scope.to)
+function stripBlockquoteMarkers(lineText) {
+    let quoteDepth = 0;
+    let innerText = lineText;
+    while (true) {
+        const match = innerText.match(BLOCKQUOTE_PREFIX);
+        if (!match)
             break;
-        lineStartOffset = newlineIndex + 1;
+        quoteDepth += 1;
+        innerText = innerText.slice(match[0].length);
     }
-    if (runStart !== null) {
-        spans.push(...findInlineCodeSpansInRange(text, runStart, runEnd));
-    }
-    return spans;
+    return { quoteDepth, innerText };
 }
-function parseDocumentInlineCodeSpans(text, lines, fences, frontmatter) {
+function collectInlineCodeSpans(text, lines, shouldSkipLine) {
     const spans = [];
     let runStart = null;
     let runEnd = 0;
+    let currentQuoteDepth = 0;
     const flushRun = () => {
         if (runStart !== null) {
             spans.push(...findInlineCodeSpansInRange(text, runStart, runEnd));
@@ -282,15 +268,36 @@ function parseDocumentInlineCodeSpans(text, lines, fences, frontmatter) {
     };
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
-        if (isLineInsideFence(fences, index) ||
-            isLineInsideFrontmatter(frontmatter, index) ||
-            isBlankLine(line.text)) {
+        if (shouldSkipLine?.(index) || isBlankLine(line.text)) {
+            flushRun();
+            currentQuoteDepth = 0;
+            continue;
+        }
+        const isAtLineStart = line.start === 0 || text[line.start - 1] === "\n";
+        if (!isAtLineStart) {
+            if (runStart === null)
+                runStart = line.start;
+            runEnd = line.end;
+            continue;
+        }
+        const { quoteDepth, innerText } = stripBlockquoteMarkers(line.text);
+        if (quoteDepth !== currentQuoteDepth) {
+            flushRun();
+            currentQuoteDepth = quoteDepth;
+        }
+        if (isBlankLine(innerText) || THEMATIC_OR_SETEXT_LINE.test(innerText)) {
             flushRun();
             continue;
         }
-        if (ATX_HEADING_LINE.test(line.text)) {
+        if (ATX_HEADING_LINE.test(innerText)) {
             flushRun();
             spans.push(...findInlineCodeSpansInRange(text, line.start, line.end));
+            continue;
+        }
+        if (LIST_MARKER.test(innerText)) {
+            flushRun();
+            runStart = line.start;
+            runEnd = line.end;
             continue;
         }
         if (runStart === null)
@@ -299,6 +306,26 @@ function parseDocumentInlineCodeSpans(text, lines, fences, frontmatter) {
     }
     flushRun();
     return spans;
+}
+function findInlineCodeSpansInScope(text, scope) {
+    const lines = [];
+    let lineStartOffset = scope.from;
+    while (lineStartOffset < scope.to) {
+        const newlineIndex = text.indexOf("\n", lineStartOffset);
+        const lineEndOffset = newlineIndex === -1 || newlineIndex > scope.to ? scope.to : newlineIndex;
+        lines.push({
+            start: lineStartOffset,
+            end: lineEndOffset,
+            text: text.slice(lineStartOffset, lineEndOffset)
+        });
+        if (newlineIndex === -1 || newlineIndex >= scope.to)
+            break;
+        lineStartOffset = newlineIndex + 1;
+    }
+    return collectInlineCodeSpans(text, lines);
+}
+function parseDocumentInlineCodeSpans(text, lines, fences, frontmatter) {
+    return collectInlineCodeSpans(text, lines, (index) => isLineInsideFence(fences, index) || isLineInsideFrontmatter(frontmatter, index));
 }
 function parseLatexRanges(context) {
     const { text, lines, fences, inlineCodeSpans } = context;

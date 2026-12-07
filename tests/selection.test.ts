@@ -515,3 +515,80 @@ test("preserves LaTeX math containing backticks while isolating dollar signs ins
     inlineCodeDollars
   );
 });
+
+test("flushes inline code runs at list, blockquote, and setext/thematic-break boundaries", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  // List item boundary: unclosed backtick in item 1 must not pair across into item 2
+  const listBoundary = "- `foo\n- bar $x$ and `y`";
+  assert.equal(
+    selected(listBoundary, expandSelection(listBoundary, at(listBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(listBoundary, expandSelection(listBoundary, at(listBoundary, "y"), allRules)),
+    "`y`"
+  );
+  // Also verify findInlineCodeSpansInScope flushes at list boundaries when paragraph scope spans both items
+  const listBoundaryNoList: SelectionRules = { ...allRules, list: false };
+  assert.equal(
+    selected(listBoundary, expandSelection(listBoundary, at(listBoundary, "y"), listBoundaryNoList)),
+    "`y`"
+  );
+
+  // Blockquote boundary: unclosed backtick before quote must not mask emphasis or math inside quote
+  const quoteBoundary = "para `a\n> quote *em* and $x$ with `b";
+  assert.equal(
+    selected(quoteBoundary, expandSelection(quoteBoundary, at(quoteBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(quoteBoundary, expandSelection(quoteBoundary, at(quoteBoundary, "em"), allRules)),
+    "*em*"
+  );
+
+  // Setext underline / thematic break boundary
+  const setextBoundary = "Head `a\n---\npara *em* and $x$ with `b";
+  assert.equal(
+    selected(setextBoundary, expandSelection(setextBoundary, at(setextBoundary, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(setextBoundary, expandSelection(setextBoundary, at(setextBoundary, "em"), allRules)),
+    "*em*"
+  );
+
+  // Valid multi-line inline code span inside a blockquote still works
+  const multilineInQuote = "> Use `$$\n> to start` and `$$`";
+  const quoteStartInner = expandSelection(multilineInQuote, at(multilineInQuote, "start"), allRules);
+  const quoteStartOuter = expandSelection(
+    multilineInQuote,
+    { anchor: quoteStartInner.from, head: quoteStartInner.to },
+    allRules
+  );
+  assert.equal(selected(multilineInQuote, quoteStartInner), "$$\n> to start");
+  assert.equal(selected(multilineInQuote, quoteStartOuter), "`$$\n> to start`");
+  assert.equal(
+    selected(multilineInQuote, expandSelection(multilineInQuote, at(multilineInQuote, "and"), noBoundaryRules)),
+    "> to start` and `$$`"
+  );
+
+  // Valid multi-line inline code span inside a single list item continuation still works
+  // even when preceded by a sibling list item with an unclosed backtick
+  const multilineInListItem = "- `unclosed\n- Use `$$\n  to start` and `$$`";
+  const listStartInner = expandSelection(multilineInListItem, at(multilineInListItem, "start"), allRules);
+  const listStartOuter = expandSelection(
+    multilineInListItem,
+    { anchor: listStartInner.from, head: listStartInner.to },
+    listBoundaryNoList
+  );
+  assert.equal(selected(multilineInListItem, listStartInner), "$$\n  to start");
+  assert.equal(selected(multilineInListItem, listStartOuter), "`$$\n  to start`");
+  assert.equal(
+    selected(
+      multilineInListItem,
+      expandSelection(multilineInListItem, at(multilineInListItem, "and"), noBoundaryRules)
+    ),
+    "  to start` and `$$`"
+  );
+});
