@@ -286,3 +286,114 @@ test("expands body before including YAML frontmatter", () => {
   assert.equal(selected(text, body), "\nhello world");
   assert.equal(selected(text, full), text);
 });
+
+test("selects full emoji grapheme clusters without splitting surrogate pairs or ZWJ sequences", () => {
+  const text = "测试 🚀 表情和 👨‍👩‍👧‍👦 与 🇨🇳 以及 ❤️ 结尾";
+
+  const rocketOffset = text.indexOf("🚀");
+  const rocketFromStart = expandSelection(text, { anchor: rocketOffset, head: rocketOffset }, allRules);
+  assert.equal(selected(text, rocketFromStart), "🚀");
+  assert.equal(rocketFromStart.to - rocketFromStart.from, "🚀".length);
+
+  const rocketFromMiddle = expandSelection(
+    text,
+    { anchor: rocketOffset + 1, head: rocketOffset + 1 },
+    allRules
+  );
+  assert.equal(selected(text, rocketFromMiddle), "🚀");
+
+  const familyOffset = text.indexOf("👨‍👩‍👧‍👦");
+  const familyFromStart = expandSelection(text, { anchor: familyOffset, head: familyOffset }, allRules);
+  assert.equal(selected(text, familyFromStart), "👨‍👩‍👧‍👦");
+  const familyFromMiddle = expandSelection(
+    text,
+    { anchor: familyOffset + 5, head: familyOffset + 5 },
+    allRules
+  );
+  assert.equal(selected(text, familyFromMiddle), "👨‍👩‍👧‍👦");
+
+  const flagOffset = text.indexOf("🇨🇳");
+  const flagFromStart = expandSelection(text, { anchor: flagOffset, head: flagOffset }, allRules);
+  assert.equal(selected(text, flagFromStart), "🇨🇳");
+  const flagFromSecond = expandSelection(text, { anchor: flagOffset + 2, head: flagOffset + 2 }, allRules);
+  assert.equal(selected(text, flagFromSecond), "🇨🇳");
+
+  const heartOffset = text.indexOf("❤️");
+  const heartFromStart = expandSelection(text, { anchor: heartOffset, head: heartOffset }, allRules);
+  assert.equal(selected(text, heartFromStart), "❤️");
+
+  const trailingEmoji = "测试 🚀";
+  const atEnd = expandSelection(
+    trailingEmoji,
+    { anchor: trailingEmoji.length, head: trailingEmoji.length },
+    allRules
+  );
+  assert.equal(selected(trailingEmoji, atEnd), "🚀");
+
+  const adjacentHeart = "hello❤️world";
+  const hello = expandSelection(adjacentHeart, { anchor: 0, head: 0 }, allRules);
+  assert.equal(selected(adjacentHeart, hello), "hello");
+  const withHeart = expandSelection(adjacentHeart, { anchor: hello.from, head: hello.to }, allRules);
+  assert.equal(selected(adjacentHeart, withHeart), "hello❤️");
+  const world = at(adjacentHeart, "world");
+  const withoutPunctuation = expandSelection(adjacentHeart, world, { ...allRules, punctuation: false });
+  assert.equal(selected(adjacentHeart, withoutPunctuation), "hello❤️world");
+});
+
+test("recognizes non-BMP CJK Extension B and mathematical letters as words", () => {
+  const sample = "测试 🚀 表情和 𠀀 生僻字";
+  const rareOffset = sample.indexOf("𠀀");
+  const rareFromStart = expandSelection(sample, { anchor: rareOffset, head: rareOffset }, allRules);
+  assert.equal(selected(sample, rareFromStart), "𠀀");
+
+  const rareFromAfter = expandSelection(
+    sample,
+    { anchor: rareOffset + "𠀀".length, head: rareOffset + "𠀀".length },
+    allRules
+  );
+  assert.equal(selected(sample, rareFromAfter), "𠀀");
+
+  const cjkRun = "测试𠀀生僻字";
+  const cjkOffset = cjkRun.indexOf("𠀀");
+  const cjkWord = expandSelection(cjkRun, { anchor: cjkOffset, head: cjkOffset }, allRules);
+  assert.equal(selected(cjkRun, cjkWord), "𠀀");
+  const fullCjkRun = expandSelection(cjkRun, { anchor: cjkWord.from, head: cjkWord.to }, allRules);
+  assert.equal(selected(cjkRun, fullCjkRun), "测试𠀀生僻字");
+
+  const mathText = "prefix 𝐀𝐁 suffix";
+  const mathOffset = mathText.indexOf("𝐀");
+  const mathWord = expandSelection(mathText, { anchor: mathOffset, head: mathOffset }, allRules);
+  assert.equal(selected(mathText, mathWord), "𝐀𝐁");
+
+  const singleMath = at(mathText, "𝐀");
+  const expandedMath = expandSelection(mathText, singleMath, { ...allRules, whitespace: false });
+  assert.equal(selected(mathText, expandedMath), "𝐀𝐁");
+
+  const mixedMath = "foo𝐀𝐁bar";
+  const mixedWord = expandSelection(mixedMath, { anchor: 0, head: 0 }, allRules);
+  assert.equal(selected(mixedMath, mixedWord), "foo𝐀𝐁bar");
+  const expandedMixedFromNonBmp = expandSelection(mixedMath, at(mixedMath, "𝐀"), allRules);
+  assert.equal(selected(mixedMath, expandedMixedFromNonBmp), "foo𝐀𝐁bar");
+});
+
+test("falls back to full code points when Intl.Segmenter is unavailable", () => {
+  const intlObject = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter = intlObject.Segmenter;
+  intlObject.Segmenter = undefined;
+  try {
+    const emojiText = "测试 🚀 𠀀 foo𝐀𝐁bar";
+    const rocketOffset = emojiText.indexOf("🚀");
+    const rocket = expandSelection(emojiText, { anchor: rocketOffset, head: rocketOffset }, allRules);
+    assert.equal(selected(emojiText, rocket), "🚀");
+
+    const rareOffset = emojiText.indexOf("𠀀");
+    const rare = expandSelection(emojiText, { anchor: rareOffset, head: rareOffset }, allRules);
+    assert.equal(selected(emojiText, rare), "𠀀");
+
+    const mathOffset = emojiText.indexOf("𝐀");
+    const math = expandSelection(emojiText, { anchor: mathOffset, head: mathOffset }, allRules);
+    assert.equal(selected(emojiText, math), "foo𝐀𝐁bar");
+  } finally {
+    intlObject.Segmenter = originalSegmenter;
+  }
+});
