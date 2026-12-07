@@ -286,3 +286,161 @@ test("expands body before including YAML frontmatter", () => {
   assert.equal(selected(text, body), "\nhello world");
   assert.equal(selected(text, full), text);
 });
+
+test("isolates inline code spans from same-line Markdown delimiters and quotes", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const spacedText = "Use `a * b` and `c * d` here";
+  const spacedMiddle = at(spacedText, "and");
+  assert.equal(selected(spacedText, expandSelection(spacedText, spacedMiddle, noBoundaryRules)), spacedText);
+
+  const tightText = "Use `a*b` and `c*d` here";
+  const tightMiddle = at(tightText, "and");
+  assert.equal(selected(tightText, expandSelection(tightText, tightMiddle, noBoundaryRules)), tightText);
+
+  const separated = "Use `a*b` foo and bar `c*d` here";
+  const separatedMiddle = at(separated, "and");
+  const separatedNext = expandSelection(separated, separatedMiddle, allRules);
+  const separatedLine = expandSelection(
+    separated,
+    { anchor: separatedNext.from, head: separatedNext.to },
+    allRules
+  );
+  assert.equal(selected(separated, separatedNext), " and ");
+  assert.equal(selected(separated, separatedLine), separated);
+
+  const boldCode = "Use `**a` foo and bar `b**` here";
+  const boldMiddle = at(boldCode, "and");
+  const boldNext = expandSelection(boldCode, boldMiddle, allRules);
+  const boldLine = expandSelection(boldCode, { anchor: boldNext.from, head: boldNext.to }, allRules);
+  assert.equal(selected(boldCode, boldNext), " and ");
+  assert.equal(selected(boldCode, boldLine), boldCode);
+
+  const inside = at(spacedText, "b");
+  const innerCode = expandSelection(spacedText, inside, allRules);
+  const outerCode = expandSelection(spacedText, { anchor: innerCode.from, head: innerCode.to }, allRules);
+  assert.equal(selected(spacedText, innerCode), "a * b");
+  assert.equal(selected(spacedText, outerCode), "`a * b`");
+
+  const wrappedEmphasis = "See *italic `a*b` text* end";
+  const italicWord = at(wrappedEmphasis, "italic");
+  const emphasisInner = expandSelection(wrappedEmphasis, italicWord, allRules);
+  const emphasisOuter = expandSelection(
+    wrappedEmphasis,
+    { anchor: emphasisInner.from, head: emphasisInner.to },
+    allRules
+  );
+  assert.equal(selected(wrappedEmphasis, emphasisInner), "italic `a*b` text");
+  assert.equal(selected(wrappedEmphasis, emphasisOuter), "*italic `a*b` text*");
+
+  const quoted = "Say \"hello `\"` world\" now";
+  const quoteWord = at(quoted, "hello");
+  const quoteInner = expandSelection(quoted, quoteWord, allRules);
+  const quoteOuter = expandSelection(quoted, { anchor: quoteInner.from, head: quoteInner.to }, allRules);
+  assert.equal(selected(quoted, quoteInner), "hello `\"` world");
+  assert.equal(selected(quoted, quoteOuter), "\"hello `\"` world\"");
+});
+
+test("isolates inline code spans from asymmetric bracket pairing", () => {
+  const text = "Type `(` to open a group (hello world).";
+  const hello = at(text, "hello");
+  const groupInner = expandSelection(text, hello, allRules);
+  const groupOuter = expandSelection(text, { anchor: groupInner.from, head: groupInner.to }, allRules);
+  assert.equal(selected(text, groupInner), "hello world");
+  assert.equal(selected(text, groupOuter), "(hello world)");
+
+  const openWord = at(text, "open");
+  const openWithSpaces = expandSelection(text, openWord, allRules);
+  const openLine = expandSelection(text, { anchor: openWithSpaces.from, head: openWithSpaces.to }, allRules);
+  assert.equal(selected(text, openWithSpaces), " open ");
+  assert.equal(selected(text, openLine), text);
+
+  const nestedOpen = "Wrap (prefix `(` suffix) cleanly.";
+  const prefix = at(nestedOpen, "prefix");
+  const nestedOpenInner = expandSelection(nestedOpen, prefix, allRules);
+  const nestedOpenOuter = expandSelection(
+    nestedOpen,
+    { anchor: nestedOpenInner.from, head: nestedOpenInner.to },
+    allRules
+  );
+  assert.equal(selected(nestedOpen, nestedOpenInner), "prefix `(` suffix");
+  assert.equal(selected(nestedOpen, nestedOpenOuter), "(prefix `(` suffix)");
+
+  const nestedClose = "Wrap (prefix `)` suffix) cleanly.";
+  const suffix = at(nestedClose, "suffix");
+  const nestedCloseInner = expandSelection(nestedClose, suffix, allRules);
+  const nestedCloseOuter = expandSelection(
+    nestedClose,
+    { anchor: nestedCloseInner.from, head: nestedCloseInner.to },
+    allRules
+  );
+  assert.equal(selected(nestedClose, nestedCloseInner), "prefix `)` suffix");
+  assert.equal(selected(nestedClose, nestedCloseOuter), "(prefix `)` suffix)");
+});
+
+test("isolates inline code spans from LaTeX detection", () => {
+  const text = "Use `$$` to start math, and `$$` to end it.";
+  const startWord = at(text, "start");
+  const withSpaces = expandSelection(text, startWord, allRules);
+  const line = expandSelection(text, { anchor: withSpaces.from, head: withSpaces.to }, allRules);
+  assert.equal(selected(text, withSpaces), " start ");
+  assert.equal(selected(text, line), text);
+
+  const inlineDollar = "Use `$` for inline math, like $a + b$ here.";
+  const inlineWord = at(inlineDollar, "inline");
+  const inlineWithSpaces = expandSelection(inlineDollar, inlineWord, allRules);
+  assert.equal(selected(inlineDollar, inlineWithSpaces), " inline ");
+
+  const mathContent = at(inlineDollar, "a + b");
+  const mathOuter = expandSelection(inlineDollar, mathContent, allRules);
+  assert.equal(selected(inlineDollar, mathOuter), "$a + b$");
+
+  const blockAfterCode = "Use `$$` to write $$x + y$$ in Markdown.";
+  const blockContent = at(blockAfterCode, "x + y");
+  const blockOuter = expandSelection(blockAfterCode, blockContent, allRules);
+  assert.equal(selected(blockAfterCode, blockOuter), "$$x + y$$");
+
+  const multilineInlineCodeMath = "Start with `$$` here.\n\nMiddle text.\n\nEnd with `$$` here.";
+  const middleWord = at(multilineInlineCodeMath, "Middle");
+  const middleWithSpace = expandSelection(multilineInlineCodeMath, middleWord, allRules);
+  const middleLine = expandSelection(
+    multilineInlineCodeMath,
+    { anchor: middleWithSpace.from, head: middleWithSpace.to },
+    allRules
+  );
+  assert.equal(selected(multilineInlineCodeMath, middleLine), "Middle text.");
+});
+
+test("supports local pairing inside inline code spans and multi-backtick spans", () => {
+  const localPairs = "Call `fn(\"hello\")` and `other(x)` here";
+  const hello = at(localPairs, "hello");
+  const quoted = expandSelection(localPairs, hello, allRules);
+  const parens = expandSelection(localPairs, { anchor: quoted.from, head: quoted.to }, allRules);
+  const innerCode = expandSelection(localPairs, { anchor: parens.from, head: parens.to }, allRules);
+  const outerCode = expandSelection(localPairs, { anchor: innerCode.from, head: innerCode.to }, allRules);
+  assert.equal(selected(localPairs, quoted), "\"hello\"");
+  assert.equal(selected(localPairs, parens), "(\"hello\")");
+  assert.equal(selected(localPairs, innerCode), "fn(\"hello\")");
+  assert.equal(selected(localPairs, outerCode), "`fn(\"hello\")`");
+
+  const unmatchedAcross = "Use `fn(a` and `b)` here";
+  const arg = at(unmatchedAcross, "a", 0);
+  const innerUnmatched = expandSelection(unmatchedAcross, arg, allRules);
+  const outerUnmatched = expandSelection(
+    unmatchedAcross,
+    { anchor: innerUnmatched.from, head: innerUnmatched.to },
+    allRules
+  );
+  assert.equal(selected(unmatchedAcross, innerUnmatched), "fn(a");
+  assert.equal(selected(unmatchedAcross, outerUnmatched), "`fn(a`");
+
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  const multiBacktick = "Use ``a `b` *c`` and ``d* e`` here";
+  const between = at(multiBacktick, "and");
+  assert.equal(selected(multiBacktick, expandSelection(multiBacktick, between, noBoundaryRules)), multiBacktick);
+
+  const tripleInline = "```a*b``` and ```c*d```";
+  const tripleMiddle = at(tripleInline, "and");
+  assert.equal(selected(tripleInline, expandSelection(tripleInline, tripleMiddle, noBoundaryRules)), tripleInline);
+});
