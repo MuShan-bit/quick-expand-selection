@@ -21,7 +21,7 @@ English | [简体中文](README.zh-CN.md)
 - **CJK word segmentation** — Uses `Intl.Segmenter` so a collapsed cursor in Chinese or Japanese prose selects an individual word before expanding to the full character run.
 - **Full multi-cursor support** — Expands and shrinks each cursor independently, cleanly handles merging at full-document scope, and restores all cursors when shrinking back.
 - **Reliable shrink history** — Steps cleanly back through every expansion level—including from full-document selections and notes with YAML frontmatter / Live Preview properties—and collapses to a cursor when no history remains.
-- **Configurable & localized** — Every rule can be toggled individually in settings. UI strings automatically follow Obsidian's interface language (English fallback + Simplified Chinese). Works on both desktop and mobile.
+- **Configurable & localized** — Every rule can be toggled individually in settings. UI strings automatically follow Obsidian's interface language (English fallback + Simplified and Traditional Chinese). Works on both desktop and mobile.
 
 ---
 

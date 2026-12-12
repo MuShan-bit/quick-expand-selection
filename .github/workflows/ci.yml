@@ -29,5 +29,23 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Verify version metadata
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("./manifest.json", "utf8"));
+            const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8"));
+            const versions = JSON.parse(fs.readFileSync("./versions.json", "utf8"));
+            if (manifest.version !== pkg.version) {
+              throw new Error(`manifest.json version (${manifest.version}) does not match package.json version (${pkg.version})`);
+            }
+            if (!manifest.minAppVersion) {
+              throw new Error("manifest.json minAppVersion is missing");
+            }
+            if (versions[manifest.version] !== manifest.minAppVersion) {
+              throw new Error(`versions.json[${manifest.version}] (${versions[manifest.version]}) does not match manifest.json minAppVersion (${manifest.minAppVersion})`);
+            }
+          '
+
       - name: Build plugin
         run: npm run build
