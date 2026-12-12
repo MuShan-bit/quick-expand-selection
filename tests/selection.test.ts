@@ -1404,3 +1404,400 @@ test("falls back to single code-point / surrogate-pair preservation when Intl.Se
     intlObject.Segmenter = originalSegmenter;
   }
 });
+
+function expandSteps(text: string, initial: SelectionState, maxSteps = 12): string[] {
+  let current = initial;
+  const steps: string[] = [];
+  for (let index = 0; index < maxSteps; index += 1) {
+    const next = expandSelection(text, current, allRules);
+    if (next.from === current.anchor && next.to === current.head) break;
+    steps.push(selected(text, next));
+    current = { anchor: next.from, head: next.to };
+  }
+  return steps;
+}
+
+test("expands task list items across standard and custom Obsidian checkboxes without treating brackets as pairs", () => {
+  const text = [
+    "- [ ] buy milk and eggs",
+    "- [x] send report",
+    "- [/] in progress",
+    "- [-] cancelled task",
+    "- [>] deferred task",
+    "- [!] urgent task",
+    "- [?] open question",
+    "- [*] starred *item* here",
+    "- [X] uppercase done"
+  ].join("\n");
+
+  assert.deepEqual(expandSteps(text, at(text, "milk")), [
+    "buy milk and eggs",
+    "- [ ] buy milk and eggs",
+    text
+  ]);
+
+  // Cursor inside the checkbox must not expand to "[x]" as an ordinary bracket pair
+  const insideCheckbox = expandSelection(text, at(text, "x"), allRules);
+  assert.equal(selected(text, insideCheckbox), "- [x] send report");
+
+  const insideOpenCheckbox = expandSelection(text, { anchor: 3, head: 4 }, allRules);
+  assert.equal(selected(text, insideOpenCheckbox), "- [ ] buy milk and eggs");
+
+  // Custom checkbox statuses skip checkbox prefix first, and [*] does not break *emphasis*
+  assert.deepEqual(expandSteps(text, at(text, "progress")), [
+    "in progress",
+    "- [/] in progress",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "cancelled")), [
+    "cancelled task",
+    "- [-] cancelled task",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "deferred")), [
+    "deferred task",
+    "- [>] deferred task",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "urgent")), [
+    "urgent task",
+    "- [!] urgent task",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "question")), [
+    "open question",
+    "- [?] open question",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "item")), [
+    "*item*",
+    "starred *item* here",
+    "- [*] starred *item* here",
+    text
+  ]);
+
+  // Ordered task list items
+  const orderedTasks = "1. [ ] first task\n2. [x] second task";
+  assert.deepEqual(expandSteps(orderedTasks, at(orderedTasks, "first")), [
+    "first task",
+    "1. [ ] first task",
+    orderedTasks
+  ]);
+});
+
+test("expands multi-line list items and continuation lines cleanly", () => {
+  const text = [
+    "- [ ] buy milk and eggs",
+    "  continued description line",
+    "- [x] send report"
+  ].join("\n");
+
+  // From first line: skips "[ ] " for line content -> full item content -> full item -> list block
+  assert.deepEqual(expandSteps(text, at(text, "milk")), [
+    "buy milk and eggs",
+    "buy milk and eggs\n  continued description line",
+    "- [ ] buy milk and eggs\n  continued description line",
+    text
+  ]);
+
+  // From continuation line: current line -> full item content -> full item -> list block
+  assert.deepEqual(expandSteps(text, at(text, "continued")), [
+    "  continued description line",
+    "buy milk and eggs\n  continued description line",
+    "- [ ] buy milk and eggs\n  continued description line",
+    text
+  ]);
+
+  // Ordered list with 2-space continuation
+  const ordered = "1. first item\n  continued line\n2. second item";
+  assert.deepEqual(expandSteps(ordered, at(ordered, "continued")), [
+    "  continued line",
+    "first item\n  continued line",
+    "1. first item\n  continued line",
+    ordered
+  ]);
+
+  // Multi-paragraph list item (blank line + indented continuation paragraph)
+  const multiPara = [
+    "- [ ] first paragraph",
+    "",
+    "  second paragraph line",
+    "- [x] next task"
+  ].join("\n");
+  assert.deepEqual(expandSteps(multiPara, at(multiPara, "second")), [
+    "  second paragraph line",
+    "first paragraph\n\n  second paragraph line",
+    "- [ ] first paragraph\n\n  second paragraph line",
+    multiPara
+  ]);
+
+  // Multi-line continuation with inline pair and LaTeX + CRLF line endings
+  const withLatex = "- [ ] compute formula\r\n  result $a + b$\r\n- [x] verify";
+  assert.deepEqual(expandSteps(withLatex, at(withLatex, "a", 1)), [
+    "a + b",
+    "$a + b$",
+    "  result $a + b$\r",
+    "compute formula\r\n  result $a + b$\r",
+    "- [ ] compute formula\r\n  result $a + b$\r",
+    withLatex
+  ]);
+});
+
+test("expands loose lists and nested loose lists without swallowing outer blank lines", () => {
+  const loose = [
+    "",
+    "- [ ] item one",
+    "",
+    "- [x] item two",
+    "",
+    "- [ ] item three",
+    ""
+  ].join("\n");
+
+  const expectedBlock = "- [ ] item one\n\n- [x] item two\n\n- [ ] item three";
+  assert.deepEqual(expandSteps(loose, at(loose, "one")), [
+    "item one",
+    "- [ ] item one",
+    expectedBlock,
+    loose
+  ]);
+  assert.deepEqual(expandSteps(loose, at(loose, "two")), [
+    "item two",
+    "- [x] item two",
+    expectedBlock,
+    loose
+  ]);
+
+  // Nested loose list
+  const nestedLoose = [
+    "- parent one",
+    "",
+    "  - child one",
+    "    child one detail",
+    "",
+    "  - child two",
+    "",
+    "- parent two"
+  ].join("\n");
+  assert.deepEqual(expandSteps(nestedLoose, at(nestedLoose, "detail")), [
+    "    child one detail",
+    "child one\n    child one detail",
+    "- child one\n    child one detail",
+    "  - child one\n    child one detail\n\n  - child two",
+    nestedLoose
+  ]);
+
+  // Different list marker types separated by blank line remain distinct list blocks
+  const mixedLists = "- bullet 1\n- bullet 2\n\n1. ordered 1\n2. ordered 2";
+  assert.deepEqual(expandSteps(mixedLists, at(mixedLists, "bullet", 0)), [
+    "bullet 1",
+    "- bullet 1",
+    "- bullet 1\n- bullet 2",
+    mixedLists
+  ]);
+  assert.deepEqual(expandSteps(mixedLists, at(mixedLists, "ordered", 0)), [
+    "ordered 1",
+    "1. ordered 1",
+    "1. ordered 1\n2. ordered 2",
+    mixedLists
+  ]);
+});
+
+test("normalizes mixed Tab and space indentation using 4-column tab stops", () => {
+  const mixedIndent = [
+    "- root",
+    "  - two spaces",
+    "\t- one tab",
+    "    - four spaces",
+    "  \t- two spaces and tab",
+    "\t  - tab and two spaces",
+    "  - two spaces sibling",
+    "- root sibling"
+  ].join("\n");
+
+  // One tab (width 4) is nested under two spaces (width 2), and shares level with
+  // four spaces (width 4) and two spaces + tab (width 4).
+  // Tab + two spaces (width 6) is nested under the width-4 block.
+  assert.deepEqual(expandSteps(mixedIndent, at(mixedIndent, "tab", 2)), [
+    "tab and two spaces",
+    "- tab and two spaces",
+    "\t  - tab and two spaces",
+    "\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces",
+    "  - two spaces\n\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces\n  - two spaces sibling",
+    mixedIndent
+  ]);
+
+  // Verify character offset (markerStart) vs visual width (indentWidth) on tab-indented item
+  assert.deepEqual(expandSteps(mixedIndent, at(mixedIndent, "one")), [
+    "one tab",
+    "- one tab",
+    "\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces",
+    "  - two spaces\n\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces\n  - two spaces sibling",
+    mixedIndent
+  ]);
+
+  // Tab continuation line under 2-space nested list item
+  const tabContinuation = [
+    "- parent",
+    "  - child",
+    "\tcontinued with tab",
+    "  - sibling"
+  ].join("\n");
+  assert.deepEqual(expandSteps(tabContinuation, at(tabContinuation, "continued")), [
+    "\tcontinued with tab",
+    "child\n\tcontinued with tab",
+    "- child\n\tcontinued with tab",
+    "  - child\n\tcontinued with tab\n  - sibling",
+    tabContinuation
+  ]);
+});
+
+test("prevents false-positive checkbox matches and terminates lists cleanly at block boundaries", () => {
+  // Wikilink and Markdown links must not be confused with task checkboxes
+  const wikilinkList = "- [[wikilink]]\n- [link](url)\n- [a](url)\n- [ab] text\n- [] empty\n- [[]] nested";
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "wikilink")), [
+    "[[wikilink]]",
+    "- [[wikilink]]",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "link", 1)), [
+    "[link]",
+    "[link](url)",
+    "- [link](url)",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "a", 0)), [
+    "[a]",
+    "[a](url)",
+    "- [a](url)",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "text")), [
+    "[ab] text",
+    "- [ab] text",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "empty")), [
+    "[] empty",
+    "- [] empty",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "nested")), [
+    "[[]] nested",
+    "- [[]] nested",
+    wikilinkList
+  ]);
+
+  // List followed by blank line and normal paragraph: paragraph is excluded, no trailing blank line
+  const listThenPara = "- [ ] item one\n- [x] item two\n\nNormal paragraph here.";
+  assert.deepEqual(expandSteps(listThenPara, at(listThenPara, "one")), [
+    "item one",
+    "- [ ] item one",
+    "- [ ] item one\n- [x] item two",
+    listThenPara
+  ]);
+  assert.equal(
+    selected(listThenPara, expandSelection(listThenPara, at(listThenPara, "Normal"), { ...allRules, whitespace: false })),
+    "Normal paragraph here."
+  );
+
+  // List followed immediately by unindented paragraph must not swallow it as continuation
+  const listImmediatePara = "- item one\nNormal line";
+  assert.deepEqual(expandSteps(listImmediatePara, at(listImmediatePara, "one")), [
+    "item one",
+    "- item one",
+    listImmediatePara
+  ]);
+
+  // Fenced code block (including indented code lines) must not be treated as list continuation
+  const listBeforeFence = [
+    "- item one",
+    "```ts",
+    "  const value = 1;",
+    "```",
+    "- item two"
+  ].join("\n");
+  assert.deepEqual(expandSteps(listBeforeFence, at(listBeforeFence, "one")), [
+    "item one",
+    "- item one",
+    listBeforeFence
+  ]);
+  assert.deepEqual(expandSteps(listBeforeFence, at(listBeforeFence, "value")), [
+    "  const value = 1;",
+    "```ts\n  const value = 1;\n```",
+    listBeforeFence
+  ]);
+
+  // Heading (including indented heading) and thematic break terminate list cleanly
+  const listBeforeHeading = "# Section\n\n- item one\n  ## Subheading\n- item two";
+  assert.deepEqual(expandSteps(listBeforeHeading, at(listBeforeHeading, "one")), [
+    "item one",
+    "- item one",
+    listBeforeHeading
+  ]);
+
+  const listWithBreak = "- item one\n\n---\n\n- item two";
+  assert.deepEqual(expandSteps(listWithBreak, at(listWithBreak, "one")), [
+    "item one",
+    "- item one",
+    listWithBreak
+  ]);
+
+  // Standalone indented text after normal paragraph is not treated as a list continuation
+  const standaloneIndented = "Normal paragraph\n\n  indented prose";
+  assert.deepEqual(expandSteps(standaloneIndented, at(standaloneIndented, "indented")), [
+    "  indented ",
+    "  indented prose",
+    standaloneIndented
+  ]);
+
+  // Spaced thematic break ("- - -") terminates list and is not parsed as a list item
+  const spacedBreak = "- item one\n- - -\n- item two";
+  assert.deepEqual(expandSteps(spacedBreak, at(spacedBreak, "one")), [
+    "item one",
+    "- item one",
+    spacedBreak
+  ]);
+
+  // Indented fenced code block is not treated as a list continuation
+  const indentedFence = "- item one\n  ```ts\n  const value = 1;\n  ```\n- item two";
+  assert.deepEqual(expandSteps(indentedFence, at(indentedFence, "one")), [
+    "item one",
+    "- item one",
+    indentedFence
+  ]);
+  assert.deepEqual(expandSteps(indentedFence, at(indentedFence, "value")), [
+    "  const value = 1;",
+    "  ```ts\n  const value = 1;\n  ```",
+    indentedFence
+  ]);
+
+  // Parent continuation line after nested child list attaches to parent, not child
+  const parentContAfterChild = [
+    "- parent one",
+    "  - child one",
+    "  parent continuation",
+    "- parent two"
+  ].join("\n");
+  assert.deepEqual(expandSteps(parentContAfterChild, at(parentContAfterChild, "child")), [
+    "child one",
+    "- child one",
+    "  - child one",
+    parentContAfterChild
+  ]);
+  assert.deepEqual(expandSteps(parentContAfterChild, at(parentContAfterChild, "continuation")), [
+    "  parent continuation",
+    "parent one\n  - child one\n  parent continuation",
+    "- parent one\n  - child one\n  parent continuation",
+    parentContAfterChild
+  ]);
+
+  // Frontmatter lists do not leak into document body lists
+  const frontmatterList = "---\ntags:\n  - alpha\n---\n\n- beta\n- gamma";
+  assert.deepEqual(expandSteps(frontmatterList, at(frontmatterList, "beta")), [
+    "- beta",
+    "- beta\n- gamma",
+    "\n- beta\n- gamma",
+    frontmatterList
+  ]);
+});
