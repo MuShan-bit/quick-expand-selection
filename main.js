@@ -16,7 +16,7 @@ const WHITESPACE = /\s/u;
 const WORD_START = /^[\p{L}\p{M}\p{N}_]/u;
 const EMOJI_MARK = /[\uFE0F\u20E3]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-const LIST_MARKER = /^(\s*)(?:(?:[-+*]|\d+[.)])\s+)/u;
+const LIST_MARKER = /^([ \t]*)(?:([-+*])|\d+([.)]))[ \t]+(?:\[[^\[\]\r\n]\][ \t]+)?/u;
 const INTERRUPTING_LIST_MARKER = /^\s*(?:[-+*]|1[.)])\s+\S/u;
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
@@ -24,7 +24,9 @@ const FRONTMATTER_OPEN = /^---\s*$/u;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
 const ATX_HEADING_LINE = /^\s{0,3}(#{1,6})(?:\s+|$)/u;
 const BLOCKQUOTE_PREFIX = /^\s{0,3}>[ \t]?/u;
+const THEMATIC_BREAK_LINE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})\r?$/u;
 const THEMATIC_OR_SETEXT_LINE = /^\s{0,3}(?:=+\s*|-+\s*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
+const TAB_STOP = 4;
 const LATEX_ENV_TOKEN = /\\(?:begin\{([^}\r\n]+)\}|end\{([^}\r\n]+)\}|\[|\])/gu;
 const wordSegmenter = (() => {
     const intlWithSegmenter = Intl;
@@ -577,39 +579,140 @@ function findContainingLatexRanges(context, range) {
 function findContainingFenceContext(context, range) {
     return context.fences.find((fence) => rangeContains(fence.range, range)) ?? null;
 }
+function getVisualIndentWidth(whitespace) {
+    let column = 0;
+    for (let index = 0; index < whitespace.length; index += 1) {
+        if (whitespace[index] === "\t") {
+            column += TAB_STOP - (column % TAB_STOP);
+        }
+        else {
+            column += 1;
+        }
+    }
+    return column;
+}
 function getListInfo(lineText) {
-    const match = lineText.match(LIST_MARKER);
+    const normalized = lineText.endsWith("\r") ? lineText.slice(0, -1) : lineText;
+    if (THEMATIC_BREAK_LINE.test(normalized))
+        return null;
+    const match = normalized.match(LIST_MARKER);
     if (!match)
         return null;
     return {
-        indent: match[1].length,
+        indentWidth: getVisualIndentWidth(match[1]),
         markerStart: match[1].length,
-        contentStart: match[0].length
+        contentStart: match[0].length,
+        markerType: match[2] ?? match[3] ?? ""
     };
 }
 function isBlankLine(text) {
     return /^\s*$/u.test(text);
 }
-function listBlockForLine(lines, index, indent) {
-    const current = getListInfo(lines[index]?.text ?? "");
-    if (!current || current.indent !== indent)
-        return null;
-    let first = index;
-    let last = index;
-    while (first > 0) {
-        const previous = getListInfo(lines[first - 1].text);
-        if (!previous || previous.indent < indent || isBlankLine(lines[first - 1].text))
-            break;
-        first -= 1;
+function getLineContentEnd(line) {
+    return line.text.endsWith("\r") ? line.end - 1 : line.end;
+}
+function parseListStructure(context) {
+    const { lines, fences, frontmatter } = context;
+    const items = [];
+    const blocks = [];
+    const lineToItemIndex = new Array(lines.length).fill(null);
+    const stack = [];
+    const extendAncestors = (lineIndex) => {
+        for (let stackIndex = 0; stackIndex < stack.length; stackIndex += 1) {
+            const frame = stack[stackIndex];
+            blocks[frame.blockIndex].endLine = lineIndex;
+        }
+    };
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+        const rawText = lines[lineIndex].text;
+        const lineText = rawText.endsWith("\r") ? rawText.slice(0, -1) : rawText;
+        if (isLineInsideFence(fences, lineIndex) ||
+            isLineInsideFrontmatter(frontmatter, lineIndex) ||
+            headingLevelAt(context, lineIndex) !== null ||
+            THEMATIC_BREAK_LINE.test(lineText)) {
+            stack.length = 0;
+            continue;
+        }
+        if (isBlankLine(lineText)) {
+            continue;
+        }
+        const marker = getListInfo(lineText);
+        if (marker) {
+            while (stack.length > 0 && blocks[stack[stack.length - 1].blockIndex].indentWidth > marker.indentWidth) {
+                stack.pop();
+            }
+            let blockIndex;
+            let parentItemIndex;
+            if (stack.length > 0 &&
+                blocks[stack[stack.length - 1].blockIndex].indentWidth === marker.indentWidth) {
+                const topFrame = stack[stack.length - 1];
+                const topBlock = blocks[topFrame.blockIndex];
+                parentItemIndex = topBlock.parentItemIndex;
+                stack.pop();
+                if (topBlock.markerType === marker.markerType) {
+                    blockIndex = topFrame.blockIndex;
+                }
+                else {
+                    blockIndex = blocks.length;
+                    blocks.push({
+                        index: blockIndex,
+                        indentWidth: marker.indentWidth,
+                        markerType: marker.markerType,
+                        startLine: lineIndex,
+                        endLine: lineIndex,
+                        parentItemIndex
+                    });
+                }
+            }
+            else {
+                parentItemIndex = stack.length > 0 ? stack[stack.length - 1].itemIndex : null;
+                if (parentItemIndex !== null) {
+                    items[parentItemIndex].hasChildList = true;
+                }
+                blockIndex = blocks.length;
+                blocks.push({
+                    index: blockIndex,
+                    indentWidth: marker.indentWidth,
+                    markerType: marker.markerType,
+                    startLine: lineIndex,
+                    endLine: lineIndex,
+                    parentItemIndex
+                });
+            }
+            const itemIndex = items.length;
+            items.push({
+                index: itemIndex,
+                startLine: lineIndex,
+                ownEndLine: lineIndex,
+                lastOwnLine: lineIndex,
+                hasChildList: false,
+                indentWidth: marker.indentWidth,
+                markerStart: marker.markerStart,
+                contentStart: marker.contentStart,
+                blockIndex,
+                parentItemIndex
+            });
+            stack.push({ blockIndex, itemIndex });
+            extendAncestors(lineIndex);
+            lineToItemIndex[lineIndex] = itemIndex;
+            continue;
+        }
+        const leadingMatch = lineText.match(/^[ \t]*/u);
+        const lineIndentWidth = getVisualIndentWidth(leadingMatch ? leadingMatch[0] : "");
+        while (stack.length > 0 && items[stack[stack.length - 1].itemIndex].indentWidth >= lineIndentWidth) {
+            stack.pop();
+        }
+        if (stack.length > 0) {
+            const ownerItem = items[stack[stack.length - 1].itemIndex];
+            ownerItem.lastOwnLine = lineIndex;
+            if (!ownerItem.hasChildList) {
+                ownerItem.ownEndLine = lineIndex;
+            }
+            extendAncestors(lineIndex);
+            lineToItemIndex[lineIndex] = ownerItem.index;
+        }
     }
-    while (last + 1 < lines.length) {
-        const nextText = lines[last + 1].text;
-        const next = getListInfo(nextText);
-        if (isBlankLine(nextText) || !next || next.indent < indent)
-            break;
-        last += 1;
-    }
-    return { from: lines[first].start, to: lines[last].end };
+    return { items, blocks, lineToItemIndex };
 }
 function headingLevelAt(context, index) {
     if (index < 0 || index >= context.lines.length)
@@ -823,42 +926,45 @@ function expandDocument(text) {
 function rangeContains(outer, inner) {
     return outer.from <= inner.from && outer.to >= inner.to;
 }
-function getListExpansionRanges(context, range) {
+function getItemEndLineIndex(text, item, range) {
+    const endOffset = range.to > range.from ? range.to - 1 : range.from;
+    const endLineIndex = lineNumberAt(text, clamp(endOffset, 0, text.length));
+    return endLineIndex <= item.ownEndLine ? item.ownEndLine : item.lastOwnLine;
+}
+function getListExpansionRanges(context, structure, range, rules) {
     const { text, lines } = context;
     const lineIndex = lineNumberAt(text, clamp(range.from, 0, text.length));
-    const currentLine = lines[lineIndex];
-    const current = getListInfo(currentLine?.text ?? "");
-    if (!current || !currentLine)
+    const itemIndex = structure.lineToItemIndex[lineIndex];
+    if (itemIndex === null || itemIndex === undefined)
         return [];
+    const item = structure.items[itemIndex];
+    const startLine = lines[item.startLine];
+    const currentLine = lines[lineIndex];
+    if (!startLine || !currentLine)
+        return [];
+    const itemEndLineIndex = getItemEndLineIndex(text, item, range);
+    const itemEndLine = lines[itemEndLineIndex];
     const ranges = [];
-    const contentStart = currentLine.start + current.contentStart;
-    if (contentStart < currentLine.end) {
-        ranges.push({ from: contentStart, to: currentLine.end });
-    }
-    const itemStart = currentLine.start + current.indent;
-    ranges.push({ from: itemStart, to: currentLine.end });
-    let indent = current.indent;
-    let itemIndex = lineIndex;
-    while (true) {
-        const block = listBlockForLine(lines, itemIndex, indent);
-        if (block)
-            ranges.push(block);
-        let parentIndex = itemIndex - 1;
-        let parentIndent = null;
-        while (parentIndex >= 0) {
-            const parent = getListInfo(lines[parentIndex].text);
-            if (parent && parent.indent < indent) {
-                parentIndent = parent.indent;
-                break;
-            }
-            if (isBlankLine(lines[parentIndex].text))
-                break;
-            parentIndex -= 1;
+    const contentStart = startLine.start + item.contentStart;
+    const hasFirstLineContent = contentStart < getLineContentEnd(startLine);
+    if (lineIndex === item.startLine) {
+        if (hasFirstLineContent) {
+            ranges.push({ from: contentStart, to: startLine.end });
         }
-        if (parentIndex < 0 || parentIndent === null)
-            break;
-        itemIndex = parentIndex;
-        indent = parentIndent;
+    }
+    else if (rules.line) {
+        ranges.push({ from: currentLine.start, to: currentLine.end });
+    }
+    if (hasFirstLineContent && itemEndLineIndex > item.startLine) {
+        ranges.push({ from: contentStart, to: itemEndLine.end });
+    }
+    const itemStart = startLine.start + item.markerStart;
+    ranges.push({ from: itemStart, to: itemEndLine.end });
+    let blockIndex = item.blockIndex;
+    while (blockIndex !== null) {
+        const block = structure.blocks[blockIndex];
+        ranges.push({ from: lines[block.startLine].start, to: lines[block.endLine].end });
+        blockIndex = block.parentItemIndex !== null ? structure.items[block.parentItemIndex].blockIndex : null;
     }
     return ranges;
 }
@@ -1501,7 +1607,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     const latexRanges = rules.latex ? findContainingLatexRanges(context, current) : [];
     const lineIndex = lineNumberAt(text, clamp(current.from, 0, text.length));
     const currentLine = context.lines[lineIndex];
-    const listInfo = rules.list && !fenceContext ? getListInfo(currentLine?.text ?? "") : null;
+    const listStructure = rules.list && !fenceContext ? parseListStructure(context) : null;
+    const listItemIndex = listStructure ? listStructure.lineToItemIndex[lineIndex] : null;
+    const listItem = listStructure && listItemIndex !== null ? listStructure.items[listItemIndex] : null;
     const isOnHeadingLine = rules.heading && headingLevelAt(context, lineIndex) !== null;
     const headingRanges = rules.heading ? headingHierarchyRanges(context, lineIndex) : [];
     if (current.from === current.to)
@@ -1529,26 +1637,29 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
             ...addSurroundingPairRanges(text, current, false, latexScope),
             ...latexRanges
         ]));
-        if (listInfo) {
-            candidates.push(...getListExpansionRanges(context, current));
+        if (listStructure && listItem) {
+            candidates.push(...getListExpansionRanges(context, listStructure, current, rules));
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
             candidates.push(expandParagraph(context, current));
         }
     }
-    else if (listInfo && currentLine) {
+    else if (listStructure && listItem && currentLine) {
         if (current.from !== current.to) {
+            const startLine = context.lines[listItem.startLine];
+            const itemEndLineIndex = getItemEndLineIndex(text, listItem, current);
+            const itemEndLine = context.lines[itemEndLineIndex];
             const itemContentScope = {
-                from: currentLine.start + listInfo.contentStart,
-                to: currentLine.end
+                from: startLine.start + listItem.contentStart,
+                to: itemEndLine.end
             };
             if (rangeContains(itemContentScope, current)) {
                 candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
                 candidates.push(expandWordRun(text, current, context.lineGraphemes));
             }
         }
-        candidates.push(...getListExpansionRanges(context, current));
+        candidates.push(...getListExpansionRanges(context, listStructure, current, rules));
     }
     else if (isOnHeadingLine && currentLine) {
         if (current.from !== current.to) {
