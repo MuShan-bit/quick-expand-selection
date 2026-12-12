@@ -1404,3 +1404,216 @@ test("falls back to single code-point / surrogate-pair preservation when Intl.Se
     intlObject.Segmenter = originalSegmenter;
   }
 });
+
+test("does not merge adjacent paragraphs when expanding from single or consecutive blank lines", () => {
+  const topLevel = "第一段内容。\n\n第二段内容。\n\n第三段内容。";
+  const topBlankOffset = topLevel.indexOf("\n\n") + 1;
+  const topFirst = expandSelection(topLevel, { anchor: topBlankOffset, head: topBlankOffset }, allRules);
+  assert.equal(selected(topLevel, topFirst), "\n");
+  const topSecond = expandSelection(topLevel, { anchor: topFirst.from, head: topFirst.to }, allRules);
+  assert.equal(selected(topLevel, topSecond), topLevel);
+
+  const underHeading = "# Title\n\n第一段内容。\n\n第二段内容。\n\n# Next";
+  const headingBlankOffset = underHeading.indexOf("第一段内容。\n\n") + "第一段内容。\n".length;
+  const h1 = expandSelection(underHeading, { anchor: headingBlankOffset, head: headingBlankOffset }, allRules);
+  const h2 = expandSelection(underHeading, { anchor: h1.from, head: h1.to }, allRules);
+  const h3 = expandSelection(underHeading, { anchor: h2.from, head: h2.to }, allRules);
+  assert.equal(selected(underHeading, h1), "\n");
+  assert.equal(selected(underHeading, h2), "# Title\n\n第一段内容。\n\n第二段内容。\n");
+  assert.equal(selected(underHeading, h3), underHeading);
+
+  const multiBlank = "# Title\n\n第一段内容。\n\n\n第二段内容。\n\n# Next";
+  const firstBlank = multiBlank.indexOf("第一段内容。\n\n\n") + "第一段内容。\n".length;
+  const secondBlank = firstBlank + 1;
+  for (const offset of [firstBlank, secondBlank]) {
+    const step1 = expandSelection(multiBlank, { anchor: offset, head: offset }, allRules);
+    const step2 = expandSelection(multiBlank, { anchor: step1.from, head: step1.to }, allRules);
+    const step3 = expandSelection(multiBlank, { anchor: step2.from, head: step2.to }, allRules);
+    const step4 = expandSelection(multiBlank, { anchor: step3.from, head: step3.to }, allRules);
+    assert.equal(selected(multiBlank, step1), "\n");
+    assert.equal(selected(multiBlank, step2), "\n\n");
+    assert.equal(selected(multiBlank, step3), "# Title\n\n第一段内容。\n\n\n第二段内容。\n");
+    assert.equal(selected(multiBlank, step4), multiBlank);
+  }
+
+  const leadingBlanks = "\n\nabc";
+  const lead1 = expandSelection(leadingBlanks, { anchor: 0, head: 0 }, allRules);
+  const lead2 = expandSelection(leadingBlanks, { anchor: lead1.from, head: lead1.to }, allRules);
+  const lead3 = expandSelection(leadingBlanks, { anchor: lead2.from, head: lead2.to }, allRules);
+  assert.equal(selected(leadingBlanks, lead1), "\n");
+  assert.equal(selected(leadingBlanks, lead2), "\n\n");
+  assert.equal(selected(leadingBlanks, lead3), leadingBlanks);
+
+  const trailingBlanks = "第一段内容。\n\n\n";
+  const trailStart = trailingBlanks.indexOf("\n\n\n") + 1;
+  const trail1 = expandSelection(trailingBlanks, { anchor: trailStart, head: trailStart }, allRules);
+  const trail2 = expandSelection(trailingBlanks, { anchor: trail1.from, head: trail1.to }, allRules);
+  const trail3 = expandSelection(trailingBlanks, { anchor: trail2.from, head: trail2.to }, allRules);
+  assert.equal(selected(trailingBlanks, trail1), "\n");
+  assert.equal(selected(trailingBlanks, trail2), "\n\n");
+  assert.equal(selected(trailingBlanks, trail3), trailingBlanks);
+
+  const crlfBlanks = "# Title\r\n\r\n第一段。\r\n\r\n\r\n第二段。\r\n\r\n# Next";
+  const crlfOffset = crlfBlanks.indexOf("第一段。\r\n\r\n\r\n") + "第一段。\r\n".length;
+  const crlf1 = expandSelection(crlfBlanks, { anchor: crlfOffset, head: crlfOffset }, allRules);
+  const crlf2 = expandSelection(crlfBlanks, { anchor: crlf1.from, head: crlf1.to }, allRules);
+  const crlf3 = expandSelection(crlfBlanks, { anchor: crlf2.from, head: crlf2.to }, allRules);
+  assert.equal(selected(crlfBlanks, crlf1), "\r\n");
+  assert.equal(selected(crlfBlanks, crlf2), "\r\n\r\n");
+  assert.equal(selected(crlfBlanks, crlf3), "# Title\r\n\r\n第一段。\r\n\r\n\r\n第二段。\r\n\r");
+
+  const whitespaceBlanks = "# Title\n\n第一段。\n  \n\n第二段。\n\n# Next";
+  const wsOffset = whitespaceBlanks.indexOf("  ");
+  const ws1 = expandSelection(whitespaceBlanks, { anchor: wsOffset, head: wsOffset }, allRules);
+  const ws2 = expandSelection(whitespaceBlanks, { anchor: ws1.from, head: ws1.to }, allRules);
+  const ws3 = expandSelection(whitespaceBlanks, { anchor: ws2.from, head: ws2.to }, allRules);
+  const ws4 = expandSelection(whitespaceBlanks, { anchor: ws3.from, head: ws3.to }, allRules);
+  assert.equal(selected(whitespaceBlanks, ws1), " ");
+  assert.equal(selected(whitespaceBlanks, ws2), "  ");
+  assert.equal(selected(whitespaceBlanks, ws3), "  \n\n");
+  assert.equal(selected(whitespaceBlanks, ws4), "# Title\n\n第一段。\n  \n\n第二段。\n");
+
+  const parensAcrossBlank = "# Title\n\n(第一段\n\n第二段)\n\n# Next";
+  const parenBlankOffset = parensAcrossBlank.indexOf("(第一段\n\n") + "(第一段\n".length;
+  const p1 = expandSelection(parensAcrossBlank, { anchor: parenBlankOffset, head: parenBlankOffset }, allRules);
+  const p2 = expandSelection(parensAcrossBlank, { anchor: p1.from, head: p1.to }, allRules);
+  assert.equal(selected(parensAcrossBlank, p1), "\n");
+  assert.equal(selected(parensAcrossBlank, p2), "# Title\n\n(第一段\n\n第二段)\n");
+
+  const withFrontmatter = "---\ntitle: Note\n\nauthor: Me\n---\n\n\nbody";
+  const fmBlank = withFrontmatter.indexOf("title: Note\n\n") + "title: Note\n".length;
+  const fm1 = expandSelection(withFrontmatter, { anchor: fmBlank, head: fmBlank }, allRules);
+  const fm2 = expandSelection(withFrontmatter, { anchor: fm1.from, head: fm1.to }, allRules);
+  assert.equal(selected(withFrontmatter, fm1), "\n");
+  assert.equal(selected(withFrontmatter, fm2), "---\ntitle: Note\n\nauthor: Me\n---");
+
+  const afterFmBlank = withFrontmatter.indexOf("---\n\n\n") + "---\n".length;
+  const afterFm1 = expandSelection(withFrontmatter, { anchor: afterFmBlank, head: afterFmBlank }, allRules);
+  const afterFm2 = expandSelection(withFrontmatter, { anchor: afterFm1.from, head: afterFm1.to }, allRules);
+  const afterFm3 = expandSelection(withFrontmatter, { anchor: afterFm2.from, head: afterFm2.to }, allRules);
+  assert.equal(selected(withFrontmatter, afterFm1), "\n");
+  assert.equal(selected(withFrontmatter, afterFm2), "\n\n");
+  assert.equal(selected(withFrontmatter, afterFm3), "\n\nbody");
+});
+
+test("does not merge paragraphs across blank lines for manual boundary-spanning selections", () => {
+  const doc = "# Title\n\n第一段第一行\n第一段第二行\n\n第二段第一行\n第二段第二行\n\n第三段。\n\n# Next";
+  const section = "# Title\n\n第一段第一行\n第一段第二行\n\n第二段第一行\n第二段第二行\n\n第三段。\n";
+
+  const blankToPara = at(doc, "\n第二段第一");
+  const blankToParaStep1 = expandSelection(doc, blankToPara, allRules);
+  const blankToParaStep2 = expandSelection(
+    doc,
+    { anchor: blankToParaStep1.from, head: blankToParaStep1.to },
+    allRules
+  );
+  assert.equal(selected(doc, blankToParaStep1), "\n第二段第一行");
+  assert.equal(selected(doc, blankToParaStep2), section);
+
+  const paraToBlank = at(doc, "第一段第二行\n\n");
+  const paraToBlankNext = expandSelection(doc, paraToBlank, allRules);
+  assert.equal(selected(doc, paraToBlankNext), section);
+
+  const acrossBlank = at(doc, "第二行\n\n第二段");
+  const acrossStep1 = expandSelection(doc, acrossBlank, allRules);
+  const acrossStep2 = expandSelection(doc, { anchor: acrossStep1.from, head: acrossStep1.to }, allRules);
+  assert.equal(selected(doc, acrossStep1), "第一段第二行\n\n第二段第一行");
+  assert.equal(selected(doc, acrossStep2), section);
+
+  const wsBlankDoc = "# Title\n\n第一段第一行\n第一段第二行\n  \n第二段内容。\n\n# Next";
+  const paraToWsBlank = at(wsBlankDoc, "第二行\n ");
+  const wsStep1 = expandSelection(wsBlankDoc, paraToWsBlank, allRules);
+  const wsStep2 = expandSelection(wsBlankDoc, { anchor: wsStep1.from, head: wsStep1.to }, allRules);
+  assert.equal(selected(wsBlankDoc, wsStep1), "第一段第二行\n  ");
+  assert.equal(selected(wsBlankDoc, wsStep2), "# Title\n\n第一段第一行\n第一段第二行\n  \n第二段内容。\n");
+});
+
+test("completes spanned lines before section for manual cross-block selections from lists and headings", () => {
+  const listToPara = "# Title\n\n- item 1\n- item 2\n\n正文第一行\n正文第二行\n\n# Next";
+  const listSection = "# Title\n\n- item 1\n- item 2\n\n正文第一行\n正文第二行\n";
+
+  for (const fragment of ["item 2\n\n正文第一", "- item 2\n\n正文第一", "item 2\n\n正文第一行"]) {
+    const partial = at(listToPara, fragment);
+    const lineCompleted = expandSelection(listToPara, partial, allRules);
+    const section = expandSelection(listToPara, { anchor: lineCompleted.from, head: lineCompleted.to }, allRules);
+    const full = expandSelection(listToPara, { anchor: section.from, head: section.to }, allRules);
+    assert.equal(selected(listToPara, lineCompleted), "- item 2\n\n正文第一行");
+    assert.equal(selected(listToPara, section), listSection);
+    assert.equal(selected(listToPara, full), listToPara);
+  }
+
+  const fullLinesCrossBlock = at(listToPara, "- item 2\n\n正文第一行");
+  assert.equal(selected(listToPara, expandSelection(listToPara, fullLinesCrossBlock, allRules)), listSection);
+
+  const noLineRules: SelectionRules = { ...allRules, line: false };
+  assert.equal(
+    selected(listToPara, expandSelection(listToPara, at(listToPara, "item 2\n\n正文第一"), noLineRules)),
+    listSection
+  );
+
+  const adjacentListToPara = "# Title\n\n- item 1\n- item 2\n正文第一行\n正文第二行\n\n# Next";
+  const adjacentPartial = at(adjacentListToPara, "item 2\n正文第一");
+  const adjacentLine = expandSelection(adjacentListToPara, adjacentPartial, allRules);
+  const adjacentBlock = expandSelection(
+    adjacentListToPara,
+    { anchor: adjacentLine.from, head: adjacentLine.to },
+    allRules
+  );
+  const adjacentSection = expandSelection(
+    adjacentListToPara,
+    { anchor: adjacentBlock.from, head: adjacentBlock.to },
+    allRules
+  );
+  assert.equal(selected(adjacentListToPara, adjacentLine), "- item 2\n正文第一行");
+  assert.equal(selected(adjacentListToPara, adjacentBlock), "- item 1\n- item 2\n正文第一行\n正文第二行");
+  assert.equal(
+    selected(adjacentListToPara, adjacentSection),
+    "# Title\n\n- item 1\n- item 2\n正文第一行\n正文第二行\n"
+  );
+
+  const nestedListToPara = "# Title\n\n- item 1\n  - nested 1\n  - nested 2\n- item 2\n\n正文第一行\n\n# Next";
+  const nestedPartial = at(nestedListToPara, "nested 2\n- item 2\n\n正文第一");
+  const nestedLine = expandSelection(nestedListToPara, nestedPartial, allRules);
+  const nestedSection = expandSelection(
+    nestedListToPara,
+    { anchor: nestedLine.from, head: nestedLine.to },
+    allRules
+  );
+  assert.equal(selected(nestedListToPara, nestedLine), "  - nested 2\n- item 2\n\n正文第一行");
+  assert.equal(
+    selected(nestedListToPara, nestedSection),
+    "# Title\n\n- item 1\n  - nested 1\n  - nested 2\n- item 2\n\n正文第一行\n"
+  );
+
+  const paraToList = "# Title\n\n正文第一行\n正文第二行\n\n- item 1\n- item 2\n\n# Next";
+  const paraToListPartial = at(paraToList, "第二行\n\n- item");
+  const paraToListLine = expandSelection(paraToList, paraToListPartial, allRules);
+  const paraToListSection = expandSelection(
+    paraToList,
+    { anchor: paraToListLine.from, head: paraToListLine.to },
+    allRules
+  );
+  assert.equal(selected(paraToList, paraToListLine), "正文第二行\n\n- item 1");
+  assert.equal(
+    selected(paraToList, paraToListSection),
+    "# Title\n\n正文第一行\n正文第二行\n\n- item 1\n- item 2\n"
+  );
+
+  const headingToPara = "# Title\n\n正文第一行\n正文第二行\n\n# Next";
+  const headingPartial = at(headingToPara, "Title\n\n正文第一");
+  const headingLine = expandSelection(headingToPara, headingPartial, allRules);
+  const headingSection = expandSelection(
+    headingToPara,
+    { anchor: headingLine.from, head: headingLine.to },
+    allRules
+  );
+  assert.equal(selected(headingToPara, headingLine), "# Title\n\n正文第一行");
+  assert.equal(selected(headingToPara, headingSection), "# Title\n\n正文第一行\n正文第二行\n");
+
+  const listLatex = "# Title\n\n- $$\na + b\n$$\n\n正文\n\n# Next";
+  const latexOuter = at(listLatex, "$$\na + b\n$$");
+  const latexLine = expandSelection(listLatex, latexOuter, allRules);
+  const latexSection = expandSelection(listLatex, { anchor: latexLine.from, head: latexLine.to }, allRules);
+  assert.equal(selected(listLatex, latexLine), "- $$\na + b\n$$");
+  assert.equal(selected(listLatex, latexSection), "# Title\n\n- $$\na + b\n$$\n\n正文\n");
+});
