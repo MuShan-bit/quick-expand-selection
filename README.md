@@ -121,7 +121,8 @@ Open **Settings → Quick Expand Selection** to enable or disable individual exp
 | Rule | Default | Behavior |
 | :--- | :---: | :--- |
 | **Whitespace** | On | Treat consecutive spaces and tabs as intermediate expansion boundaries. |
-| **Punctuation and symbols** | On | Treat Markdown markers, punctuation, and symbols as expansion boundaries. |
+| **Punctuation and symbols** | On | Treat adjacent punctuation and symbols as intermediate expansion boundaries (and include them in non-whitespace tokens). |
+| **Pairs and inline syntax** | On | Expand inner-then-outer across brackets, quotes, Obsidian wikilinks (`[[...]]`), and Markdown inline formatting (`**...**`, `~~...~~`, `==...==`, `` `...` ``). |
 | **Paragraphs and lines** | On | Expand to the current line, then to the enclosing paragraph. |
 | **List hierarchy** | On | Expand through list-item content, list item with marker, nested list block, and parent list blocks. |
 | **Code blocks** | On | Use IDE-style pair/line/body/fence expansion inside fenced code blocks. |

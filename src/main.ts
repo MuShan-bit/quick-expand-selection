@@ -1,6 +1,7 @@
 import { Editor, Notice, Plugin } from "obsidian";
 import {
   getDefaultSelectionRules,
+  normalizeSelectionRules,
   offsetToPosition,
   positionToOffset,
   type SelectionRules,
@@ -61,10 +62,7 @@ export default class QuickExpandSelectionPlugin extends Plugin {
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...saved,
-      rules: {
-        ...getDefaultSelectionRules(),
-        ...(saved?.rules ?? {})
-      }
+      rules: normalizeSelectionRules(saved?.rules)
     };
   }
 
