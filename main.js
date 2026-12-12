@@ -804,11 +804,40 @@ function isParagraphBoundaryLine(context, lineIndex) {
         isLineInsideFrontmatter(context.frontmatter, lineIndex) ||
         headingLevelAt(context, lineIndex) !== null);
 }
+function isStandaloneBlankLine(context, lineIndex) {
+    if (lineIndex < 0 || lineIndex >= context.lines.length)
+        return false;
+    return (isBlankLine(context.lines[lineIndex].text) &&
+        !isLineInsideFence(context.fences, lineIndex) &&
+        !isLineInsideFrontmatter(context.frontmatter, lineIndex));
+}
 function expandParagraph(context, range) {
     const { text, lines } = context;
+    if (lines.length === 0)
+        return null;
     const startLine = lineNumberAt(text, range.from);
     const endOffset = range.to > range.from ? range.to - 1 : range.from;
     const endLine = lineNumberAt(text, endOffset);
+    let allBlank = true;
+    let hasBoundary = false;
+    for (let lineIndex = startLine; lineIndex <= endLine; lineIndex += 1) {
+        if (!isStandaloneBlankLine(context, lineIndex))
+            allBlank = false;
+        if (isParagraphBoundaryLine(context, lineIndex))
+            hasBoundary = true;
+    }
+    if (allBlank) {
+        let first = startLine;
+        let last = endLine;
+        while (first > 0 && isStandaloneBlankLine(context, first - 1))
+            first -= 1;
+        while (last + 1 < lines.length && isStandaloneBlankLine(context, last + 1))
+            last += 1;
+        const to = last + 1 < lines.length ? lines[last + 1].start : lines[last].end;
+        return { from: lines[first].start, to };
+    }
+    if (hasBoundary)
+        return null;
     let first = startLine;
     let last = endLine;
     while (first > 0 && !isParagraphBoundaryLine(context, first - 1))
@@ -1529,8 +1558,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
             ...addSurroundingPairRanges(text, current, false, latexScope),
             ...latexRanges
         ]));
-        if (listInfo) {
-            candidates.push(...getListExpansionRanges(context, current));
+        const listRanges = listInfo ? getListExpansionRanges(context, current) : [];
+        if (listRanges.some((range) => rangeContains(range, current))) {
+            candidates.push(...listRanges);
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
@@ -1538,29 +1568,45 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
         }
     }
     else if (listInfo && currentLine) {
-        if (current.from !== current.to) {
-            const itemContentScope = {
-                from: currentLine.start + listInfo.contentStart,
-                to: currentLine.end
-            };
-            if (rangeContains(itemContentScope, current)) {
-                candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
-                candidates.push(expandWordRun(text, current, context.lineGraphemes));
+        const listRanges = getListExpansionRanges(context, current);
+        if (listRanges.some((range) => rangeContains(range, current))) {
+            if (current.from !== current.to) {
+                const itemContentScope = {
+                    from: currentLine.start + listInfo.contentStart,
+                    to: currentLine.end
+                };
+                if (rangeContains(itemContentScope, current)) {
+                    candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+                    candidates.push(expandWordRun(text, current, context.lineGraphemes));
+                }
             }
+            candidates.push(...listRanges);
         }
-        candidates.push(...getListExpansionRanges(context, current));
+        else if (rules.line) {
+            candidates.push(getCodeLineRange(text, current));
+            candidates.push(expandParagraph(context, current));
+        }
     }
     else if (isOnHeadingLine && currentLine) {
-        if (current.from !== current.to) {
-            const headingLineScope = { from: currentLine.start, to: currentLine.end };
-            candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
-            candidates.push(expandWordRun(text, current, context.lineGraphemes));
+        const headingLineScope = { from: currentLine.start, to: currentLine.end };
+        if (rangeContains(headingLineScope, current)) {
+            if (current.from !== current.to) {
+                candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+                candidates.push(expandWordRun(text, current, context.lineGraphemes));
+            }
+            candidates.push(headingLineScope);
         }
-        candidates.push({ from: currentLine.start, to: currentLine.end });
+        else if (rules.line) {
+            candidates.push(getCodeLineRange(text, current));
+            candidates.push(expandParagraph(context, current));
+        }
     }
     else {
-        if (current.from !== current.to) {
-            const paragraphScope = expandParagraph(context, current) ?? { from: 0, to: text.length };
+        const paragraphRange = expandParagraph(context, current);
+        const endOffset = current.to > current.from ? current.to - 1 : current.from;
+        const isSingleLine = lineNumberAt(text, endOffset) === lineIndex;
+        if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
+            const paragraphScope = paragraphRange ?? { from: 0, to: text.length };
             candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
             candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
             candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
@@ -1569,7 +1615,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
         }
         if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
-            candidates.push(expandParagraph(context, current));
+            candidates.push(paragraphRange);
         }
     }
     if (headingRanges.length > 0) {
