@@ -1,9 +1,11 @@
+import type { SelectionRules } from "./selection";
+
 export interface LocaleStrings {
   commands: {
     expandSelection: string;
     shrinkSelection: string;
   };
-  rules: Record<"whitespace" | "punctuation" | "line" | "list" | "code" | "latex" | "heading", { name: string; description: string }>;
+  rules: Record<keyof SelectionRules, { name: string; description: string }>;
   settings: {
     heading: string;
     descriptionName: string;
@@ -25,7 +27,8 @@ const en: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
-    punctuation: { name: "Punctuation and symbols", description: "Treat Markdown markers, punctuation, and symbols as expansion boundaries." },
+    punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
+    pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, wikilinks, and Markdown inline formatting." },
     line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
     list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
     code: { name: "Code blocks", description: "Use IDE-style expansion inside fenced code blocks, including the whole code block." },
@@ -53,7 +56,8 @@ const zhCn: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
-    punctuation: { name: "标点和符号", description: "将 Markdown 标记、标点和符号作为扩选边界。" },
+    punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
+    pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、双链及 Markdown 行内格式。" },
     line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
     list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
     code: { name: "代码段", description: "在 fenced code block 内按 IDE 风格扩选，并支持整个代码段。" },

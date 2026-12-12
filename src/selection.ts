@@ -11,6 +11,7 @@ export interface TextRange {
 export interface SelectionRules {
   whitespace: boolean;
   punctuation: boolean;
+  pairs: boolean;
   line: boolean;
   list: boolean;
   code: boolean;
@@ -26,6 +27,7 @@ export interface SelectionState {
 const DEFAULT_RULES: SelectionRules = {
   whitespace: true,
   punctuation: true,
+  pairs: true,
   line: true,
   list: true,
   code: true,
@@ -1819,7 +1821,7 @@ export function expandSelection(
   selection: SelectionState,
   inputRules: Partial<SelectionRules> = DEFAULT_RULES
 ): TextRange {
-  const rules = { ...DEFAULT_RULES, ...inputRules };
+  const rules = normalizeSelectionRules(inputRules);
   const current = normalizeRange(getSelectionRange(selection), text.length);
   const context = createDocumentContext(text);
   const candidates: Array<TextRange | null> = [];
@@ -1853,7 +1855,7 @@ export function expandSelection(
     const latexScope = latexRanges[latexRanges.length - 1];
     candidates.push(
       ...sortRangesInnermostFirst([
-        ...addSurroundingPairRanges(text, current, false, latexScope),
+        ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
         ...latexRanges
       ])
     );
@@ -1870,7 +1872,9 @@ export function expandSelection(
         to: currentLine.end
       };
       if (rangeContains(itemContentScope, current)) {
-        candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+        if (rules.pairs) {
+          candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+        }
         candidates.push(expandWordRun(text, current, context.lineGraphemes));
       }
     }
@@ -1878,14 +1882,18 @@ export function expandSelection(
   } else if (isOnHeadingLine && currentLine) {
     if (current.from !== current.to) {
       const headingLineScope = { from: currentLine.start, to: currentLine.end };
-      candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+      if (rules.pairs) {
+        candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+      }
       candidates.push(expandWordRun(text, current, context.lineGraphemes));
     }
     candidates.push({ from: currentLine.start, to: currentLine.end });
   } else {
     if (current.from !== current.to) {
       const paragraphScope = expandParagraph(context, current) ?? { from: 0, to: text.length };
-      candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
+      if (rules.pairs) {
+        candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
+      }
       candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
       candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
       candidates.push(expandWordRun(text, current, context.lineGraphemes));
@@ -1953,6 +1961,20 @@ export function offsetToPosition(text: string, offset: number): TextPosition {
 
 export function getDefaultSelectionRules(): SelectionRules {
   return { ...DEFAULT_RULES };
+}
+
+export function normalizeSelectionRules(
+  input?: Partial<Record<keyof SelectionRules, unknown>> | null
+): SelectionRules {
+  const rules = getDefaultSelectionRules();
+  if (!input) return rules;
+  for (const key of Object.keys(rules) as Array<keyof SelectionRules>) {
+    const value = input[key];
+    if (typeof value === "boolean") {
+      rules[key] = value;
+    }
+  }
+  return rules;
 }
 
 export function getDocumentBodyRange(text: string): TextRange | null {

@@ -5,6 +5,7 @@ var obsidian = require('obsidian');
 const DEFAULT_RULES = {
     whitespace: true,
     punctuation: true,
+    pairs: true,
     line: true,
     list: true,
     code: true,
@@ -1492,7 +1493,7 @@ function getSelectionRange(selection) {
     };
 }
 function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
-    const rules = { ...DEFAULT_RULES, ...inputRules };
+    const rules = normalizeSelectionRules(inputRules);
     const current = normalizeRange(getSelectionRange(selection), text.length);
     const context = createDocumentContext(text);
     const candidates = [];
@@ -1526,7 +1527,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     else if (latexRanges.length > 0) {
         const latexScope = latexRanges[latexRanges.length - 1];
         candidates.push(...sortRangesInnermostFirst([
-            ...addSurroundingPairRanges(text, current, false, latexScope),
+            ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
             ...latexRanges
         ]));
         if (listInfo) {
@@ -1544,7 +1545,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
                 to: currentLine.end
             };
             if (rangeContains(itemContentScope, current)) {
-                candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+                if (rules.pairs) {
+                    candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+                }
                 candidates.push(expandWordRun(text, current, context.lineGraphemes));
             }
         }
@@ -1553,7 +1556,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     else if (isOnHeadingLine && currentLine) {
         if (current.from !== current.to) {
             const headingLineScope = { from: currentLine.start, to: currentLine.end };
-            candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+            if (rules.pairs) {
+                candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+            }
             candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
         candidates.push({ from: currentLine.start, to: currentLine.end });
@@ -1561,7 +1566,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES) {
     else {
         if (current.from !== current.to) {
             const paragraphScope = expandParagraph(context, current) ?? { from: 0, to: text.length };
-            candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
+            if (rules.pairs) {
+                candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
+            }
             candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
             candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
             candidates.push(expandWordRun(text, current, context.lineGraphemes));
@@ -1613,6 +1620,18 @@ function offsetToPosition(text, offset) {
 }
 function getDefaultSelectionRules() {
     return { ...DEFAULT_RULES };
+}
+function normalizeSelectionRules(input) {
+    const rules = getDefaultSelectionRules();
+    if (!input)
+        return rules;
+    for (const key of Object.keys(rules)) {
+        const value = input[key];
+        if (typeof value === "boolean") {
+            rules[key] = value;
+        }
+    }
+    return rules;
 }
 function getDocumentBodyRange(text) {
     const lines = getLines(text);
@@ -1733,7 +1752,8 @@ const en = {
     },
     rules: {
         whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
-        punctuation: { name: "Punctuation and symbols", description: "Treat Markdown markers, punctuation, and symbols as expansion boundaries." },
+        punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
+        pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, wikilinks, and Markdown inline formatting." },
         line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
         list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
         code: { name: "Code blocks", description: "Use IDE-style expansion inside fenced code blocks, including the whole code block." },
@@ -1760,7 +1780,8 @@ const zhCn = {
     },
     rules: {
         whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
-        punctuation: { name: "标点和符号", description: "将 Markdown 标记、标点和符号作为扩选边界。" },
+        punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
+        pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、双链及 Markdown 行内格式。" },
         line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
         list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
         code: { name: "代码段", description: "在 fenced code block 内按 IDE 风格扩选，并支持整个代码段。" },
@@ -1798,6 +1819,7 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
     getSettingDefinitions() {
         const strings = getLocaleStrings();
         const defaults = getDefaultSelectionRules();
+        const ruleKeys = Object.keys(defaults);
         return [
             {
                 type: "group",
@@ -1807,7 +1829,7 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
                         name: strings.settings.descriptionName,
                         desc: strings.settings.description
                     },
-                    ...Object.keys(strings.rules).map((key) => {
+                    ...ruleKeys.map((key) => {
                         const description = strings.rules[key];
                         return {
                             name: description.name,
@@ -1831,7 +1853,9 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
     }
     getControlValue(key) {
         const rule = this.getRuleKey(key);
-        return rule ? this.plugin.settings.rules[rule] : undefined;
+        if (!rule)
+            return undefined;
+        return this.plugin.settings.rules[rule] ?? getDefaultSelectionRules()[rule];
     }
     async setControlValue(key, value) {
         const rule = this.getRuleKey(key);
@@ -1842,6 +1866,8 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
     }
     display() {
         const strings = getLocaleStrings();
+        const defaults = getDefaultSelectionRules();
+        const ruleKeys = Object.keys(defaults);
         const { containerEl } = this;
         containerEl.empty();
         new obsidian.Setting(containerEl)
@@ -1851,14 +1877,14 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
             text: strings.settings.description,
             cls: "setting-item-description"
         });
-        Object.keys(strings.rules).forEach((key) => {
+        ruleKeys.forEach((key) => {
             const description = strings.rules[key];
             new obsidian.Setting(containerEl)
                 .setName(description.name)
                 .setDesc(description.description)
                 .addToggle((toggle) => {
                 toggle
-                    .setValue(this.plugin.settings.rules[key])
+                    .setValue(this.plugin.settings.rules[key] ?? defaults[key])
                     .onChange(async (value) => {
                     this.plugin.settings.rules[key] = value;
                     await this.plugin.saveSettings();
@@ -1879,7 +1905,7 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
         if (!key.startsWith(prefix))
             return null;
         const rule = key.slice(prefix.length);
-        return Object.prototype.hasOwnProperty.call(getLocaleStrings().rules, rule) ? rule : null;
+        return Object.prototype.hasOwnProperty.call(getDefaultSelectionRules(), rule) ? rule : null;
     }
 }
 
@@ -1922,10 +1948,7 @@ class QuickExpandSelectionPlugin extends obsidian.Plugin {
         this.settings = {
             ...DEFAULT_SETTINGS,
             ...saved,
-            rules: {
-                ...getDefaultSelectionRules(),
-                ...(saved?.rules ?? {})
-            }
+            rules: normalizeSelectionRules(saved?.rules)
         };
     }
     async saveSettings() {
