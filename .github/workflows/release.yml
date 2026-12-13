@@ -37,7 +37,25 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name }}
         run: |
-          test "$(node -p "require('./manifest.json').version")" = "$RELEASE_TAG"
+          node -e '
+            const fs = require("node:fs");
+            const tag = process.env.RELEASE_TAG;
+            const manifest = JSON.parse(fs.readFileSync("./manifest.json", "utf8"));
+            const pkg = JSON.parse(fs.readFileSync("./package.json", "utf8"));
+            const versions = JSON.parse(fs.readFileSync("./versions.json", "utf8"));
+            if (manifest.version !== tag) {
+              throw new Error(`manifest.json version (${manifest.version}) does not match release tag (${tag})`);
+            }
+            if (pkg.version !== tag) {
+              throw new Error(`package.json version (${pkg.version}) does not match release tag (${tag})`);
+            }
+            if (!manifest.minAppVersion) {
+              throw new Error("manifest.json minAppVersion is missing");
+            }
+            if (versions[tag] !== manifest.minAppVersion) {
+              throw new Error(`versions.json[${tag}] (${versions[tag]}) does not match manifest.json minAppVersion (${manifest.minAppVersion})`);
+            }
+          '
 
       - name: Generate artifact attestations
         uses: actions/attest-build-provenance@v2
@@ -45,9 +63,10 @@ jobs:
           subject-path: |
             main.js
             manifest.json
+            versions.json
 
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" main.js manifest.json --clobber
+        run: gh release upload "$RELEASE_TAG" main.js manifest.json versions.json --clobber
