@@ -1,7 +1,9 @@
 import {
+  createDocumentContext,
   expandSelection,
   getDocumentBodyRange,
   getSelectionRange,
+  type DocumentContext,
   type SelectionRules,
   type SelectionState
 } from "./selection";
@@ -15,6 +17,7 @@ export interface EditorSelectionAdapter {
 export interface EditorHistory {
   text: string;
   snapshots: SelectionState[][];
+  context?: DocumentContext;
 }
 
 function snapshotsEqual(left: SelectionState[], right: SelectionState[]): boolean {
@@ -32,12 +35,16 @@ function snapshotsEqual(left: SelectionState[], right: SelectionState[]): boolea
 function isClampedFullDocumentMatch(
   text: string,
   expected: SelectionState[],
-  actual: SelectionState[]
+  actual: SelectionState[],
+  context?: DocumentContext
 ): boolean {
   if (expected.length !== 1 || actual.length !== 1) return false;
   const expectedRange = getSelectionRange(expected[0]);
   const actualRange = getSelectionRange(actual[0]);
-  const bodyRange = getDocumentBodyRange(text);
+  const bodyRange =
+    context && context.text === text
+      ? context.frontmatter?.bodyRange ?? null
+      : getDocumentBodyRange(text);
 
   const expectedIsFullDoc = expectedRange.from === 0 && expectedRange.to === text.length;
   const expectedIsFullBody =
@@ -65,15 +72,19 @@ export function ensureEditorHistory(
   text: string,
   current: SelectionState[]
 ): EditorHistory {
+  const existingContext =
+    existing?.text === text && existing.context?.text === text ? existing.context : undefined;
   const existingTop = existing?.snapshots.at(-1);
   if (
     !existing ||
     existing.text !== text ||
     !existingTop ||
     (!snapshotsEqual(existingTop, current) &&
-      !isClampedFullDocumentMatch(text, existingTop, current))
+      !isClampedFullDocumentMatch(text, existingTop, current, existingContext))
   ) {
-    return { text, snapshots: [current] };
+    return existingContext
+      ? { text, snapshots: [current], context: existingContext }
+      : { text, snapshots: [current] };
   }
   return existing;
 }
@@ -90,8 +101,14 @@ export function expandWithHistory(
   }
 
   const history = ensureEditorHistory(existing, text, current);
+  const context =
+    history.context && history.context.text === text
+      ? history.context
+      : createDocumentContext(text);
+  history.context = context;
+
   const next = current.map((selection) => {
-    const nextRange = expandSelection(text, selection, rules);
+    const nextRange = expandSelection(text, selection, rules, context);
     return selection.anchor <= selection.head
       ? { anchor: nextRange.from, head: nextRange.to }
       : { anchor: nextRange.to, head: nextRange.from };
@@ -125,7 +142,9 @@ export function shrinkWithHistory(
     const collapsed = collapseSelections(current);
     adapter.setSelections(collapsed);
     const applied = adapter.getSelections();
-    return { text, snapshots: [applied.length > 0 ? applied : collapsed] };
+    return history.context
+      ? { text, snapshots: [applied.length > 0 ? applied : collapsed], context: history.context }
+      : { text, snapshots: [applied.length > 0 ? applied : collapsed] };
   }
 
   // Pop current snapshot and find the most recent distinct prior snapshot
@@ -144,7 +163,9 @@ export function shrinkWithHistory(
     const collapsed = collapseSelections(current);
     adapter.setSelections(collapsed);
     const applied = adapter.getSelections();
-    return { text, snapshots: [applied.length > 0 ? applied : collapsed] };
+    return history.context
+      ? { text, snapshots: [applied.length > 0 ? applied : collapsed], context: history.context }
+      : { text, snapshots: [applied.length > 0 ? applied : collapsed] };
   }
 
   adapter.setSelections(target);

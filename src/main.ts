@@ -1,10 +1,9 @@
 import { Editor, Notice, Plugin } from "obsidian";
+import { createEditorAdapter } from "./adapter";
 import {
   getDefaultSelectionRules,
-  offsetToPosition,
-  positionToOffset,
-  type SelectionRules,
-  type SelectionState
+  normalizeSelectionRules,
+  type SelectionRules
 } from "./selection";
 import {
   expandWithHistory,
@@ -61,10 +60,7 @@ export default class QuickExpandSelectionPlugin extends Plugin {
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...saved,
-      rules: {
-        ...getDefaultSelectionRules(),
-        ...(saved?.rules ?? {})
-      }
+      rules: normalizeSelectionRules(saved?.rules)
     };
   }
 
@@ -78,53 +74,7 @@ export default class QuickExpandSelectionPlugin extends Plugin {
   }
 
   private createAdapter(editor: Editor): EditorSelectionAdapter {
-    const posToOffset = (text: string, pos: { line: number; ch: number }): number =>
-      typeof editor.posToOffset === "function"
-        ? editor.posToOffset(pos)
-        : positionToOffset(text, pos);
-
-    const offsetToPos = (text: string, offset: number): { line: number; ch: number } =>
-      typeof editor.offsetToPos === "function"
-        ? editor.offsetToPos(offset)
-        : offsetToPosition(text, offset);
-
-    return {
-      getText: () => editor.getValue(),
-      getSelections: () => {
-        const text = editor.getValue();
-        const raw = typeof editor.listSelections === "function" ? editor.listSelections() : [];
-        if (raw.length > 0) {
-          return raw.map((selection) => ({
-            anchor: posToOffset(text, selection.anchor),
-            head: posToOffset(text, selection.head)
-          }));
-        }
-        return [
-          {
-            anchor: posToOffset(text, editor.getCursor("anchor")),
-            head: posToOffset(text, editor.getCursor("head"))
-          }
-        ];
-      },
-      setSelections: (selections: SelectionState[]) => {
-        if (selections.length === 0) return;
-        const text = editor.getValue();
-        if (selections.length === 1 || typeof editor.setSelections !== "function") {
-          const primary = selections[0];
-          editor.setSelection(
-            offsetToPos(text, primary.anchor),
-            offsetToPos(text, primary.head)
-          );
-          return;
-        }
-        editor.setSelections(
-          selections.map((selection) => ({
-            anchor: offsetToPos(text, selection.anchor),
-            head: offsetToPos(text, selection.head)
-          }))
-        );
-      }
-    };
+    return createEditorAdapter(editor);
   }
 
   private expand(editor: Editor): void {
