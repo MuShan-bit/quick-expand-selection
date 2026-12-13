@@ -1,9 +1,11 @@
+import type { SelectionRules } from "./selection";
+
 export interface LocaleStrings {
   commands: {
     expandSelection: string;
     shrinkSelection: string;
   };
-  rules: Record<"whitespace" | "punctuation" | "line" | "list" | "code" | "latex" | "heading", { name: string; description: string }>;
+  rules: Record<keyof SelectionRules, { name: string; description: string }>;
   settings: {
     heading: string;
     descriptionName: string;
@@ -25,7 +27,8 @@ const en: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
-    punctuation: { name: "Punctuation and symbols", description: "Treat Markdown markers, punctuation, and symbols as expansion boundaries." },
+    punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
+    pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, wikilinks, and Markdown inline formatting." },
     line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
     list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
     code: { name: "Code blocks", description: "Use IDE-style expansion inside fenced code blocks, including the whole code block." },
@@ -53,7 +56,8 @@ const zhCn: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
-    punctuation: { name: "标点和符号", description: "将 Markdown 标记、标点和符号作为扩选边界。" },
+    punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
+    pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、双链及 Markdown 行内格式。" },
     line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
     list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
     code: { name: "代码段", description: "在 fenced code block 内按 IDE 风格扩选，并支持整个代码段。" },
@@ -81,7 +85,8 @@ const zhTw: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "空白字元", description: "將連續空格、換行與定位字元作為擴大選取邊界。" },
-    punctuation: { name: "標點與符號", description: "將 Markdown 標記、標點與符號作為擴大選取邊界。" },
+    punctuation: { name: "標點與符號", description: "將相鄰標點與符號作為中間擴大選取邊界。" },
+    pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、雙向連結與 Markdown 行內格式。" },
     line: { name: "段落與整行", description: "先擴大選取到目前這一行，再擴大到連續段落。" },
     list: { name: "清單層級", description: "在清單中依序擴大選取清單項目內容與目前清單區塊。" },
     code: { name: "程式碼區塊", description: "在圍欄程式碼區塊內依 IDE 風格擴大選取，並支援整個程式碼區塊。" },

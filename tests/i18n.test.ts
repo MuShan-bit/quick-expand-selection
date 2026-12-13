@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { getLocaleStringsForLanguage, type LocaleStrings } from "../src/i18n-core";
+import { getDefaultSelectionRules, type SelectionRules } from "../src/selection";
 
 function assertCompleteLocale(locale: LocaleStrings): void {
   assert.ok(locale.commands.expandSelection.length > 0);
@@ -101,4 +102,19 @@ test("provides complete locale strings for English, Simplified Chinese, and Trad
   assertCompleteLocale(getLocaleStringsForLanguage("en"));
   assertCompleteLocale(getLocaleStringsForLanguage("zh-CN"));
   assertCompleteLocale(getLocaleStringsForLanguage("zh-TW"));
+});
+
+test("defines non-empty localized names and descriptions for all selection rules including pairs", () => {
+  const ruleKeys = Object.keys(getDefaultSelectionRules()) as Array<keyof SelectionRules>;
+  assert.ok(ruleKeys.includes("pairs"));
+
+  for (const language of ["en", "zh", "zh-TW"]) {
+    const strings = getLocaleStringsForLanguage(language);
+    assert.deepEqual(Object.keys(strings.rules), ruleKeys);
+    for (const key of ruleKeys) {
+      assert.ok(strings.rules[key].name.trim().length > 0, `missing ${language}.rules.${key}.name`);
+      assert.ok(strings.rules[key].description.trim().length > 0, `missing ${language}.rules.${key}.description`);
+    }
+    assert.ok(!strings.rules.punctuation.description.includes("Markdown"));
+  }
 });

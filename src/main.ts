@@ -1,6 +1,10 @@
 import { Editor, Notice, Plugin } from "obsidian";
 import { createEditorAdapter } from "./adapter";
-import { getDefaultSelectionRules, type SelectionRules } from "./selection";
+import {
+  getDefaultSelectionRules,
+  normalizeSelectionRules,
+  type SelectionRules
+} from "./selection";
 import {
   expandWithHistory,
   shrinkWithHistory,
@@ -56,10 +60,7 @@ export default class QuickExpandSelectionPlugin extends Plugin {
     this.settings = {
       ...DEFAULT_SETTINGS,
       ...saved,
-      rules: {
-        ...getDefaultSelectionRules(),
-        ...(saved?.rules ?? {})
-      }
+      rules: normalizeSelectionRules(saved?.rules)
     };
   }
 

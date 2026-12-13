@@ -11,6 +11,7 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
   override getSettingDefinitions(): SettingDefinitionItem[] {
     const strings = getLocaleStrings();
     const defaults = getDefaultSelectionRules();
+    const ruleKeys = Object.keys(defaults) as Array<keyof SelectionRules>;
     return [
       {
         type: "group",
@@ -20,7 +21,7 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
             name: strings.settings.descriptionName,
             desc: strings.settings.description
           },
-          ...(Object.keys(strings.rules) as Array<keyof SelectionRules>).map((key) => {
+          ...ruleKeys.map((key) => {
             const description = strings.rules[key];
             return {
               name: description.name,
@@ -45,7 +46,8 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
 
   override getControlValue(key: string): unknown {
     const rule = this.getRuleKey(key);
-    return rule ? this.plugin.settings.rules[rule] : undefined;
+    if (!rule) return undefined;
+    return this.plugin.settings.rules[rule] ?? getDefaultSelectionRules()[rule];
   }
 
   override async setControlValue(key: string, value: unknown): Promise<void> {
@@ -57,6 +59,8 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
 
   override display(): void {
     const strings = getLocaleStrings();
+    const defaults = getDefaultSelectionRules();
+    const ruleKeys = Object.keys(defaults) as Array<keyof SelectionRules>;
     const { containerEl } = this;
     containerEl.empty();
     new Setting(containerEl)
@@ -67,14 +71,14 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
       cls: "setting-item-description"
     });
 
-    (Object.keys(strings.rules) as Array<keyof SelectionRules>).forEach((key) => {
+    ruleKeys.forEach((key) => {
       const description = strings.rules[key];
       new Setting(containerEl)
         .setName(description.name)
         .setDesc(description.description)
         .addToggle((toggle) => {
           toggle
-            .setValue(this.plugin.settings.rules[key])
+            .setValue(this.plugin.settings.rules[key] ?? defaults[key])
             .onChange(async (value) => {
               this.plugin.settings.rules[key] = value;
               await this.plugin.saveSettings();
@@ -97,6 +101,6 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
     if (!key.startsWith(prefix)) return null;
 
     const rule = key.slice(prefix.length) as keyof SelectionRules;
-    return Object.prototype.hasOwnProperty.call(getLocaleStrings().rules, rule) ? rule : null;
+    return Object.prototype.hasOwnProperty.call(getDefaultSelectionRules(), rule) ? rule : null;
   }
 }
