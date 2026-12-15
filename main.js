@@ -1280,9 +1280,146 @@ function getContainingListRangesForNonItemLine(context, structure, range) {
     return sortRangesInnermostFirst(ranges);
 }
 
-const INTERRUPTING_LIST_MARKER = /^\s*(?:[-+*]|1[.)])\s+\S/u;
-const BLOCKQUOTE_PREFIX = /^\s{0,3}>[ \t]?/u;
-const THEMATIC_OR_SETEXT_LINE = /^\s{0,3}(?:=+\s*|-+\s*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
+const ANY_LIST_ITEM_MARKER = /^( {0,3})(?:([-+*])|(\d{1,9})([.)]))(?:([ \t]+)(.*)|()$)$/u;
+const INTERRUPTING_LIST_MARKER = /^ {0,3}(?:[-+*]|1[.)])[ \t]+\S/u;
+const BLOCKQUOTE_PREFIX = /^ {0,3}>[ \t]?/u;
+const THEMATIC_OR_SETEXT_LINE = /^ {0,3}(?:=+[ \t]*|-+[ \t]*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
+const HTML_BLOCK_TYPE1_START = /^ {0,3}<(pre|script|style|textarea)(?:[\s>]|$)/iu;
+const HTML_BLOCK_TYPE1_END = /<\/(?:pre|script|style|textarea)>/iu;
+const HTML_BLOCK_TYPE2_START = /^ {0,3}<!--/u;
+const HTML_BLOCK_TYPE3_START = /^ {0,3}<\?/u;
+const HTML_BLOCK_TYPE4_START = /^ {0,3}<![a-z]/iu;
+const HTML_BLOCK_TYPE5_START = /^ {0,3}<!\[CDATA\[/u;
+const HTML_BLOCK_TYPE6_START = /^ {0,3}<\/?(?:address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul)(?:[\s/>]|$)/iu;
+function getLeadingIndentWidth(lineText) {
+    const match = lineText.match(/^[ \t]*/u);
+    return getVisualIndentWidth(match ? match[0] : "");
+}
+function parseListItemMarkerAtIndent(lineText, baseIndent = 0) {
+    if (THEMATIC_BREAK_LINE.test(lineText))
+        return null;
+    const match = lineText.match(ANY_LIST_ITEM_MARKER);
+    if (!match)
+        return null;
+    const leadingSpaces = match[1] ?? "";
+    const bullet = match[2];
+    const digits = match[3];
+    const orderedDelim = match[4];
+    const spacesAfter = match[5] ?? "";
+    const rest = match[6] ?? "";
+    const itemIndent = baseIndent + leadingSpaces.length;
+    const markerText = bullet ?? `${digits}${orderedDelim}`;
+    const hasContent = /\S/u.test(rest);
+    // CommonMark: empty list item or marker followed by >=5 spaces gives contentIndent = itemIndent + marker + 1
+    const spaceWidth = hasContent
+        ? Math.min(getVisualIndentWidth(spacesAfter), 4)
+        : 1;
+    const contentIndent = itemIndent + markerText.length + Math.max(1, spaceWidth);
+    return {
+        itemIndent,
+        contentIndent,
+        markerType: bullet ?? orderedDelim ?? "",
+        isOrdered: bullet === undefined,
+        orderedNumber: digits !== undefined ? Number(digits) : 0,
+        hasContent
+    };
+}
+function detectHtmlBlockStart(innerText) {
+    if (HTML_BLOCK_TYPE1_START.test(innerText))
+        return 1;
+    if (HTML_BLOCK_TYPE2_START.test(innerText))
+        return 2;
+    if (HTML_BLOCK_TYPE3_START.test(innerText))
+        return 3;
+    if (HTML_BLOCK_TYPE4_START.test(innerText))
+        return 4;
+    if (HTML_BLOCK_TYPE5_START.test(innerText))
+        return 5;
+    if (HTML_BLOCK_TYPE6_START.test(innerText))
+        return 6;
+    return null;
+}
+function isHtmlBlockEndLine(type, innerText) {
+    switch (type) {
+        case 1:
+            return HTML_BLOCK_TYPE1_END.test(innerText);
+        case 2:
+            return innerText.includes("-->");
+        case 3:
+            return innerText.includes("?>");
+        case 4:
+            return innerText.includes(">");
+        case 5:
+            return innerText.includes("]]>");
+        case 6:
+            return false;
+    }
+}
+function hasUnescapedPipe(lineText) {
+    for (let i = 0; i < lineText.length; i += 1) {
+        if (lineText[i] === "|" && !isEscaped(lineText, i))
+            return true;
+    }
+    return false;
+}
+function countGfmTableCells(lineText) {
+    const trimmed = lineText.trim();
+    if (!trimmed)
+        return 0;
+    let pipeCount = 0;
+    let parts = 1;
+    for (let i = 0; i < trimmed.length; i += 1) {
+        if (trimmed[i] === "|" && !isEscaped(trimmed, i)) {
+            pipeCount += 1;
+            parts += 1;
+        }
+    }
+    if (pipeCount === 0)
+        return 0;
+    if (trimmed.startsWith("|"))
+        parts -= 1;
+    if (trimmed.endsWith("|") && !isEscaped(trimmed, trimmed.length - 1))
+        parts -= 1;
+    return Math.max(0, parts);
+}
+function getGfmTableDelimiterColumns(lineText) {
+    const trimmed = lineText.trim();
+    if (!trimmed || !trimmed.includes("-") || !trimmed.includes("|"))
+        return 0;
+    const stripped = trimmed.replace(/^\|/u, "").replace(/\|$/u, "");
+    const cells = stripped.split("|");
+    if (cells.length === 0)
+        return 0;
+    for (const cell of cells) {
+        if (!/^[ \t]*:?-+:?[ \t]*$/u.test(cell))
+            return 0;
+    }
+    return cells.length;
+}
+function stripLeadingIndentColumns(lineText, columns) {
+    let consumed = 0;
+    let index = 0;
+    while (index < lineText.length && consumed < columns) {
+        const ch = lineText[index];
+        if (ch === " ") {
+            consumed += 1;
+            index += 1;
+        }
+        else if (ch === "\t") {
+            const tabWidth = 4 - (consumed % 4);
+            if (consumed + tabWidth > columns) {
+                const remainingSpaces = consumed + tabWidth - columns;
+                return " ".repeat(remainingSpaces) + lineText.slice(index + 1);
+            }
+            consumed += tabWidth;
+            index += 1;
+        }
+        else {
+            break;
+        }
+    }
+    return lineText.slice(index);
+}
 // Per CommonMark, opening backticks respect backslash escaping (isEscaped),
 // whereas backslashes inside inline code spans are literal and do not escape closing backticks.
 function findInlineCodeSpansInRange(text, start, end) {
@@ -1339,13 +1476,16 @@ function collectInlineCodeSpans(text, lines, shouldSkipLine) {
     let runStart = null;
     let runEnd = 0;
     let currentQuoteDepth = 0;
-    let inListRun = false;
+    const listStack = [];
+    let activeHtmlBlock = null;
+    let activeTableQuoteDepth = null;
+    let activeIndentedCodeQuoteDepth = null;
     const flushRun = () => {
         if (runStart !== null) {
             spans.push(...findInlineCodeSpansInRange(text, runStart, runEnd));
             runStart = null;
         }
-        inListRun = false;
+        listStack.length = 0;
     };
     for (let index = 0; index < lines.length; index += 1) {
         const line = lines[index];
@@ -1353,16 +1493,74 @@ function collectInlineCodeSpans(text, lines, shouldSkipLine) {
         if (shouldSkipLine?.(index) || isBlankLine(lineText)) {
             flushRun();
             currentQuoteDepth = 0;
+            activeTableQuoteDepth = null;
+            activeIndentedCodeQuoteDepth = null;
+            if (activeHtmlBlock?.type === 6 || shouldSkipLine?.(index)) {
+                activeHtmlBlock = null;
+            }
             continue;
         }
         const isAtLineStart = line.start === 0 || text[line.start - 1] === "\n";
         if (!isAtLineStart) {
-            if (runStart === null)
+            if (runStart === null) {
+                const fullStart = lineStart(text, line.start);
+                const fullLineRaw = text.slice(fullStart, line.end);
+                const fullLineText = fullLineRaw.endsWith("\r") ? fullLineRaw.slice(0, -1) : fullLineRaw;
+                const { quoteDepth, innerText } = stripBlockquoteMarkers(fullLineText);
+                currentQuoteDepth = quoteDepth;
+                const marker = parseListItemMarkerAtIndent(innerText);
+                if (marker) {
+                    listStack.push({
+                        quoteDepth,
+                        itemIndent: marker.itemIndent,
+                        contentIndent: marker.contentIndent,
+                        markerType: marker.markerType
+                    });
+                }
                 runStart = line.start;
+            }
             runEnd = line.end;
             continue;
         }
         const { quoteDepth, innerText } = stripBlockquoteMarkers(lineText);
+        if (activeHtmlBlock !== null) {
+            if (quoteDepth < activeHtmlBlock.quoteDepth) {
+                activeHtmlBlock = null;
+            }
+            else if (activeHtmlBlock.type === 6 && isBlankLine(innerText)) {
+                activeHtmlBlock = null;
+                continue;
+            }
+            else {
+                if (isHtmlBlockEndLine(activeHtmlBlock.type, innerText)) {
+                    activeHtmlBlock = null;
+                }
+                continue;
+            }
+        }
+        if (activeIndentedCodeQuoteDepth !== null) {
+            if (quoteDepth === activeIndentedCodeQuoteDepth &&
+                !isBlankLine(innerText) &&
+                getLeadingIndentWidth(innerText) >= 4) {
+                continue;
+            }
+            activeIndentedCodeQuoteDepth = null;
+        }
+        if (activeTableQuoteDepth !== null) {
+            const tableBroken = quoteDepth !== activeTableQuoteDepth ||
+                isBlankLine(innerText) ||
+                THEMATIC_OR_SETEXT_LINE.test(innerText) ||
+                ATX_HEADING_LINE.test(innerText) ||
+                detectHtmlBlockStart(innerText) !== null ||
+                parseListItemMarkerAtIndent(innerText) !== null ||
+                !hasUnescapedPipe(innerText);
+            if (!tableBroken) {
+                spans.push(...findInlineCodeSpansInRange(text, line.start, line.end));
+                continue;
+            }
+            activeTableQuoteDepth = null;
+        }
+        const quoteDropped = runStart !== null && quoteDepth < currentQuoteDepth;
         if (runStart === null) {
             currentQuoteDepth = quoteDepth;
         }
@@ -1381,15 +1579,129 @@ function collectInlineCodeSpans(text, lines, shouldSkipLine) {
             spans.push(...findInlineCodeSpansInRange(text, line.start, line.end));
             continue;
         }
-        const startsListItem = runStart === null || inListRun
-            ? LIST_MARKER.test(innerText)
-            : INTERRUPTING_LIST_MARKER.test(innerText);
-        if (startsListItem) {
+        // HTML block (CommonMark Types 1-6 can interrupt paragraphs and end outer/inner quote runs)
+        const htmlType = detectHtmlBlockStart(innerText);
+        if (htmlType !== null) {
             flushRun();
+            currentQuoteDepth = quoteDepth;
+            if (!isHtmlBlockEndLine(htmlType, innerText)) {
+                activeHtmlBlock = { type: htmlType, quoteDepth };
+            }
+            continue;
+        }
+        // GFM table header + delimiter row
+        const headerColumns = countGfmTableCells(innerText);
+        if (headerColumns > 0 && index + 1 < lines.length && !shouldSkipLine?.(index + 1)) {
+            const nextRaw = lines[index + 1].text;
+            const nextLineText = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+            const nextQuote = stripBlockquoteMarkers(nextLineText);
+            if (nextQuote.quoteDepth === quoteDepth &&
+                getGfmTableDelimiterColumns(nextQuote.innerText) === headerColumns) {
+                flushRun();
+                currentQuoteDepth = quoteDepth;
+                spans.push(...findInlineCodeSpansInRange(text, line.start, line.end));
+                activeTableQuoteDepth = quoteDepth;
+                index += 1;
+                continue;
+            }
+        }
+        // 4-space indented code block (cannot interrupt an open paragraph)
+        if (runStart === null && listStack.length === 0 && getLeadingIndentWidth(innerText) >= 4) {
+            activeIndentedCodeQuoteDepth = quoteDepth;
+            currentQuoteDepth = quoteDepth;
+            continue;
+        }
+        // List item start / sibling / nested list handling
+        let startsListItem = false;
+        let nextListFrame = null;
+        let keepListFrames = 0;
+        if (runStart === null || quoteDropped) {
+            const marker = parseListItemMarkerAtIndent(innerText);
+            if (marker) {
+                startsListItem = true;
+                nextListFrame = {
+                    quoteDepth,
+                    itemIndent: marker.itemIndent,
+                    contentIndent: marker.contentIndent,
+                    markerType: marker.markerType
+                };
+                keepListFrames = 0;
+            }
+        }
+        else if (listStack.length > 0) {
+            const lineIndent = getLeadingIndentWidth(innerText);
+            const topFrame = listStack[listStack.length - 1];
+            if (lineIndent >= topFrame.contentIndent) {
+                // Indented inside current list item's content: only a nested interrupting list marker
+                // with 0-3 spaces relative to contentIndent can interrupt the item's paragraph.
+                const stripped = stripLeadingIndentColumns(innerText, topFrame.contentIndent);
+                if (INTERRUPTING_LIST_MARKER.test(stripped)) {
+                    const marker = parseListItemMarkerAtIndent(stripped, topFrame.contentIndent);
+                    if (marker) {
+                        startsListItem = true;
+                        nextListFrame = {
+                            quoteDepth,
+                            itemIndent: marker.itemIndent,
+                            contentIndent: marker.contentIndent,
+                            markerType: marker.markerType
+                        };
+                        keepListFrames = listStack.length;
+                    }
+                }
+            }
+            else {
+                // At or outside current list item's marker column: check enclosing/sibling list frames.
+                let matchingFrameIndex = -1;
+                for (let f = listStack.length - 1; f >= 0; f -= 1) {
+                    if (lineIndent < listStack[f].contentIndent) {
+                        matchingFrameIndex = f;
+                    }
+                    else {
+                        break;
+                    }
+                }
+                const parentContentIndent = matchingFrameIndex > 0 ? listStack[matchingFrameIndex - 1].contentIndent : 0;
+                const stripped = parentContentIndent > 0
+                    ? stripLeadingIndentColumns(innerText, parentContentIndent)
+                    : innerText;
+                const marker = parseListItemMarkerAtIndent(stripped, parentContentIndent);
+                if (marker) {
+                    const siblingFrame = matchingFrameIndex >= 0 ? listStack[matchingFrameIndex] : null;
+                    const isSameListSibling = siblingFrame !== null && marker.markerType === siblingFrame.markerType;
+                    const isInterrupting = (!marker.isOrdered || marker.orderedNumber === 1) && marker.hasContent;
+                    if (isSameListSibling || isInterrupting) {
+                        startsListItem = true;
+                        nextListFrame = {
+                            quoteDepth,
+                            itemIndent: marker.itemIndent,
+                            contentIndent: marker.contentIndent,
+                            markerType: marker.markerType
+                        };
+                        keepListFrames = Math.max(0, matchingFrameIndex);
+                    }
+                }
+            }
+        }
+        else if (INTERRUPTING_LIST_MARKER.test(innerText)) {
+            const marker = parseListItemMarkerAtIndent(innerText);
+            if (marker) {
+                startsListItem = true;
+                nextListFrame = {
+                    quoteDepth,
+                    itemIndent: marker.itemIndent,
+                    contentIndent: marker.contentIndent,
+                    markerType: marker.markerType
+                };
+                keepListFrames = 0;
+            }
+        }
+        if (startsListItem && nextListFrame) {
+            const savedFrames = listStack.slice(0, keepListFrames);
+            flushRun();
+            listStack.push(...savedFrames, nextListFrame);
             currentQuoteDepth = quoteDepth;
             runStart = line.start;
             runEnd = line.end;
-            inListRun = true;
             continue;
         }
         if (runStart === null)
@@ -1885,6 +2197,20 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     }
     else if (listStructure && listItem && currentLine) {
         const listRanges = getListExpansionRanges(context, listStructure, current, rules);
+        const getSpanningInlineCodeRanges = (scope) => {
+            if (!rules.pairs || current.from === current.to)
+                return null;
+            const spanningInlineCode = getDocumentInlineCodeSpans(context).find((span) => (!scope || !rangeContains(scope, span)) && rangeContains(span, current));
+            if (!spanningInlineCode)
+                return null;
+            const spanRanges = [];
+            if (spanningInlineCode.contentFrom < spanningInlineCode.contentTo &&
+                rangeContains({ from: spanningInlineCode.contentFrom, to: spanningInlineCode.contentTo }, current)) {
+                spanRanges.push(...addSurroundingPairRanges(text, current, true, { from: spanningInlineCode.contentFrom, to: spanningInlineCode.contentTo }, false, false));
+            }
+            pushPairWithInner(spanRanges, spanningInlineCode.from, spanningInlineCode.contentFrom, spanningInlineCode.contentTo, spanningInlineCode.to, current);
+            return sortRangesInnermostFirst(spanRanges);
+        };
         if (listRanges.some((range) => rangeContains(range, current))) {
             if (current.from !== current.to) {
                 const startLine = context.lines[listItem.startLine];
@@ -1896,16 +2222,28 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 };
                 if (rangeContains(itemContentScope, current)) {
                     if (rules.pairs) {
-                        candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+                        const spanningRanges = getSpanningInlineCodeRanges(itemContentScope);
+                        if (spanningRanges) {
+                            candidates.push(...spanningRanges);
+                        }
+                        else {
+                            candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+                        }
                     }
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));
                 }
             }
             candidates.push(...listRanges);
         }
-        else if (rules.line) {
-            candidates.push(getCodeLineRange(text, current));
-            candidates.push(expandParagraph(context, current));
+        else {
+            const spanningRanges = getSpanningInlineCodeRanges();
+            if (spanningRanges) {
+                candidates.push(...spanningRanges);
+            }
+            if (rules.line) {
+                candidates.push(getCodeLineRange(text, current));
+                candidates.push(expandParagraph(context, current));
+            }
         }
     }
     else if (isOnHeadingLine && currentLine) {

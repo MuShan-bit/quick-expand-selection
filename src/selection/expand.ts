@@ -14,6 +14,7 @@ import {
   isBlankLine,
   lineNumberAt,
   normalizeRange,
+  pushPairWithInner,
   rangeContains,
   sortRangesInnermostFirst
 } from "./utils";
@@ -33,7 +34,7 @@ import {
   getItemEndLineIndex,
   getListExpansionRanges
 } from "./list";
-import { addSurroundingPairRanges } from "./pairs";
+import { addSurroundingPairRanges, getDocumentInlineCodeSpans } from "./pairs";
 import { findContainingLatexRanges } from "./latex";
 
 function isParagraphBoundaryLine(context: DocumentContext, lineIndex: number): boolean {
@@ -158,6 +159,42 @@ export function expandSelection(
     }
   } else if (listStructure && listItem && currentLine) {
     const listRanges = getListExpansionRanges(context, listStructure, current, rules);
+    const getSpanningInlineCodeRanges = (scope?: TextRange): TextRange[] | null => {
+      if (!rules.pairs || current.from === current.to) return null;
+      const spanningInlineCode = getDocumentInlineCodeSpans(context).find(
+        (span) => (!scope || !rangeContains(scope, span)) && rangeContains(span, current)
+      );
+      if (!spanningInlineCode) return null;
+      const spanRanges: TextRange[] = [];
+      if (
+        spanningInlineCode.contentFrom < spanningInlineCode.contentTo &&
+        rangeContains(
+          { from: spanningInlineCode.contentFrom, to: spanningInlineCode.contentTo },
+          current
+        )
+      ) {
+        spanRanges.push(
+          ...addSurroundingPairRanges(
+            text,
+            current,
+            true,
+            { from: spanningInlineCode.contentFrom, to: spanningInlineCode.contentTo },
+            false,
+            false
+          )
+        );
+      }
+      pushPairWithInner(
+        spanRanges,
+        spanningInlineCode.from,
+        spanningInlineCode.contentFrom,
+        spanningInlineCode.contentTo,
+        spanningInlineCode.to,
+        current
+      );
+      return sortRangesInnermostFirst(spanRanges);
+    };
+
     if (listRanges.some((range) => rangeContains(range, current))) {
       if (current.from !== current.to) {
         const startLine = context.lines[listItem.startLine];
@@ -169,15 +206,26 @@ export function expandSelection(
         };
         if (rangeContains(itemContentScope, current)) {
           if (rules.pairs) {
-            candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+            const spanningRanges = getSpanningInlineCodeRanges(itemContentScope);
+            if (spanningRanges) {
+              candidates.push(...spanningRanges);
+            } else {
+              candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+            }
           }
           candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
       }
       candidates.push(...listRanges);
-    } else if (rules.line) {
-      candidates.push(getCodeLineRange(text, current));
-      candidates.push(expandParagraph(context, current));
+    } else {
+      const spanningRanges = getSpanningInlineCodeRanges();
+      if (spanningRanges) {
+        candidates.push(...spanningRanges);
+      }
+      if (rules.line) {
+        candidates.push(getCodeLineRange(text, current));
+        candidates.push(expandParagraph(context, current));
+      }
     }
   } else if (isOnHeadingLine && currentLine) {
     const headingLineScope = { from: currentLine.start, to: currentLine.end };

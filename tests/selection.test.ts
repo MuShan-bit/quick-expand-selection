@@ -1178,6 +1178,123 @@ test("flushes inline code runs at list, blockquote, and setext/thematic-break bo
   );
 });
 
+test("refines inline code span flush on quote depth drop, list continuations, HTML/indented/table blocks, and lazy list spans", () => {
+  const noBoundaryRules: SelectionRules = { ...allRules, whitespace: false, punctuation: false };
+
+  // 1. Blockquote depth drop into non-1 ordered list, empty list item, HTML block, or GFM table flushes
+  const dropToNonOneList = ">> foo `a\n2. bar $x$ and `b";
+  assert.equal(
+    selected(dropToNonOneList, expandSelection(dropToNonOneList, at(dropToNonOneList, "x"), allRules)),
+    "$x$"
+  );
+
+  const dropToEmptyList = ">> foo `a\n+ \nbar $x$ and `b";
+  assert.equal(
+    selected(dropToEmptyList, expandSelection(dropToEmptyList, at(dropToEmptyList, "x"), allRules)),
+    "$x$"
+  );
+
+  const dropToHtmlBlock = ">> foo `a\n<div>block</div>\n\nbar $x$ and `b";
+  assert.equal(
+    selected(dropToHtmlBlock, expandSelection(dropToHtmlBlock, at(dropToHtmlBlock, "x"), allRules)),
+    "$x$"
+  );
+
+  const dropToPlainLazy = ">> foo `$x$\nbar` baz";
+  assert.notEqual(
+    selected(dropToPlainLazy, expandSelection(dropToPlainLazy, at(dropToPlainLazy, "x"), allRules)),
+    "$x$"
+  );
+  assert.equal(
+    selected(dropToPlainLazy, expandSelection(dropToPlainLazy, at(dropToPlainLazy, "x"), noBoundaryRules)),
+    "$x$\nbar"
+  );
+
+  // 2. Indented continuation line inside a list item starting with non-1 ordered number (2.) does NOT flush
+  const listContinuationNonOne = "- foo `a\n  2. bar $x$ and `b";
+  assert.notEqual(
+    selected(
+      listContinuationNonOne,
+      expandSelection(listContinuationNonOne, at(listContinuationNonOne, "x"), allRules)
+    ),
+    "$x$"
+  );
+  const contInner = expandSelection(listContinuationNonOne, at(listContinuationNonOne, "x"), noBoundaryRules);
+  assert.equal(selected(listContinuationNonOne, contInner), "a\n  2. bar $x$ and ");
+
+  // Nested interrupting bullet / 1. list item inside a list item DOES flush
+  const nestedBulletFlush = "- foo `a\n  - nested $x$ and `b";
+  assert.equal(
+    selected(nestedBulletFlush, expandSelection(nestedBulletFlush, at(nestedBulletFlush, "x"), allRules)),
+    "$x$"
+  );
+
+  // 3. Paragraph continuation indented by >= 4 spaces with a list marker does NOT flush
+  const fourSpaceListInPara = "para `a\n    - item $x$ and `b";
+  assert.notEqual(
+    selected(fourSpaceListInPara, expandSelection(fourSpaceListInPara, at(fourSpaceListInPara, "x"), allRules)),
+    "$x$"
+  );
+  const fourSpaceInner = expandSelection(
+    fourSpaceListInPara,
+    at(fourSpaceListInPara, "x"),
+    { ...noBoundaryRules, list: false }
+  );
+  assert.equal(selected(fourSpaceListInPara, fourSpaceInner), "a\n    - item $x$ and ");
+
+  // 4a. HTML blocks (comment, <script>, <div>) flush preceding unclosed backticks and do not leak
+  const htmlCommentBoundary = "para `a\n<!-- comment `b -->\nbar $x$ and `c";
+  assert.equal(
+    selected(htmlCommentBoundary, expandSelection(htmlCommentBoundary, at(htmlCommentBoundary, "x"), allRules)),
+    "$x$"
+  );
+
+  const htmlDivBoundary = "para `a\n<div>\n  raw `b\n</div>\n\nbar $x$ and `c";
+  assert.equal(
+    selected(htmlDivBoundary, expandSelection(htmlDivBoundary, at(htmlDivBoundary, "x"), allRules)),
+    "$x$"
+  );
+
+  // 4b. 4-space indented code block at block start does not leak backtick into following paragraph
+  const indentedCodeBoundary = "    const s = `unclosed\npara $x$ and `b";
+  assert.equal(
+    selected(
+      indentedCodeBoundary,
+      expandSelection(indentedCodeBoundary, at(indentedCodeBoundary, "x"), allRules)
+    ),
+    "$x$"
+  );
+
+  // 4c. GFM table interrupts paragraph and isolates rows from cross-row backtick leakage
+  const tableBoundary = "para `a\n| Col 1 | Col 2 |\n| --- | --- |\n| `row1 | cell |\n| $x$ | `row2 |";
+  assert.equal(
+    selected(tableBoundary, expandSelection(tableBoundary, at(tableBoundary, "x"), allRules)),
+    "$x$"
+  );
+  const tableInlineCode = "| Col 1 | Col 2 |\n| --- | --- |\n| `foo` | bar |";
+  assert.equal(
+    selected(tableInlineCode, expandSelection(tableInlineCode, at(tableInlineCode, "foo"), allRules)),
+    "`foo`"
+  );
+
+  // 5. Multi-line inline code span starting on a list marker line with unindented lazy continuation
+  // produces consistent inner/outer and local pair scopes from both the marker line and continuation line
+  const lazyListSpan = "- foo `(a\nb)` bar";
+  const fromMarker1 = expandSelection(lazyListSpan, at(lazyListSpan, "a"), allRules);
+  const fromMarker2 = expandSelection(lazyListSpan, { anchor: fromMarker1.from, head: fromMarker1.to }, allRules);
+  const fromMarker3 = expandSelection(lazyListSpan, { anchor: fromMarker2.from, head: fromMarker2.to }, allRules);
+  assert.equal(selected(lazyListSpan, fromMarker1), "a\nb");
+  assert.equal(selected(lazyListSpan, fromMarker2), "(a\nb)");
+  assert.equal(selected(lazyListSpan, fromMarker3), "`(a\nb)`");
+
+  const fromCont1 = expandSelection(lazyListSpan, at(lazyListSpan, "b"), allRules);
+  const fromCont2 = expandSelection(lazyListSpan, { anchor: fromCont1.from, head: fromCont1.to }, allRules);
+  const fromCont3 = expandSelection(lazyListSpan, { anchor: fromCont2.from, head: fromCont2.to }, allRules);
+  assert.equal(selected(lazyListSpan, fromCont1), "a\nb");
+  assert.equal(selected(lazyListSpan, fromCont2), "(a\nb)");
+  assert.equal(selected(lazyListSpan, fromCont3), "`(a\nb)`");
+});
+
 test("selects full emoji grapheme clusters without splitting surrogate pairs or ZWJ sequences", () => {
   const text = "测试 🚀 表情和 👨‍👩‍👧‍👦 与 🇨🇳 以及 ❤️ 结尾";
 
