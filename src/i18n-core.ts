@@ -28,9 +28,11 @@ const en: LocaleStrings = {
   rules: {
     whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
     punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
-    pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, wikilinks, and Markdown inline formatting." },
+    pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, links, embeds, comments, tags, and Markdown inline formatting." },
     line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
     list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
+    blockquote: { name: "Blockquotes and callouts", description: "Expand through blockquote line content, callout body, and nested blockquote blocks." },
+    table: { name: "Tables", description: "Within a Markdown table, expand through cell content, cell with pipes, table row, and full table." },
     code: { name: "Code blocks", description: "Use IDE-style expansion inside fenced code blocks, including the whole code block." },
     latex: { name: "LaTeX", description: "Recognize inline math, \\(...\\), \\[...\\], and $...$." },
     heading: { name: "Heading hierarchy", description: "Expand the current heading, then the content under that heading." }
@@ -57,9 +59,11 @@ const zhCn: LocaleStrings = {
   rules: {
     whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
     punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
-    pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、双链及 Markdown 行内格式。" },
+    pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、链接、双链嵌入、注释、嵌套标签及 Markdown 行内格式。" },
     line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
     list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
+    blockquote: { name: "引用块与 Callout", description: "在引用块与 Obsidian Callout 中依次扩选行内容、Callout 正文及嵌套引用块。" },
+    table: { name: "表格", description: "在 Markdown 表格中依次扩选单元格内容、含竖线单元格、表格行与完整表格。" },
     code: { name: "代码段", description: "在 fenced code block 内按 IDE 风格扩选，并支持整个代码段。" },
     latex: { name: "LaTeX", description: "识别行级数学环境、\\(...\\)、\\[...\\] 和 $...$。" },
     heading: { name: "标题层级", description: "在标题中扩选当前标题，再扩选到该标题的内容区域。" }
@@ -86,9 +90,11 @@ const zhTw: LocaleStrings = {
   rules: {
     whitespace: { name: "空白字元", description: "將連續空格、換行與定位字元作為擴大選取邊界。" },
     punctuation: { name: "標點與符號", description: "將相鄰標點與符號作為中間擴大選取邊界。" },
-    pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、雙向連結與 Markdown 行內格式。" },
+    pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、連結、雙向連結嵌入、註解、巢狀標籤與 Markdown 行內格式。" },
     line: { name: "段落與整行", description: "先擴大選取到目前這一行，再擴大到連續段落。" },
     list: { name: "清單層級", description: "在清單中依序擴大選取清單項目內容與目前清單區塊。" },
+    blockquote: { name: "引用區塊與 Callout", description: "在引用區塊與 Obsidian Callout 中依序擴大選取行內容、Callout 正文與巢狀引用區塊。" },
+    table: { name: "表格", description: "在 Markdown 表格中依序擴大選取儲存格內容、含直線儲存格、表格列與完整表格。" },
     code: { name: "程式碼區塊", description: "在圍欄程式碼區塊內依 IDE 風格擴大選取，並支援整個程式碼區塊。" },
     latex: { name: "LaTeX", description: "辨識行內數學公式、\\(...\\)、\\[...\\] 與 $...$。" },
     heading: { name: "標題層級", description: "在標題中先選取目前標題，再擴大到該標題的內容區域。" }

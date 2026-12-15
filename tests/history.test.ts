@@ -207,3 +207,41 @@ test("supports multi-cursor expand and shrink across links, embeds, Obsidian com
   history = shrinkWithHistory(history, editor);
   assert.deepEqual(selectedTexts(editor), ["docs", "Note", "secret", "sub"]);
 });
+
+test("supports multi-cursor expand and shrink across frontmatter, callout, and table", () => {
+  const text = [
+    "---",
+    "title: Demo Note",
+    "---",
+    "",
+    "> [!note] Callout",
+    "> Quoted body",
+    "",
+    "| Col A | Col B |",
+    "| --- | --- |",
+    "| cell one | cell two |"
+  ].join("\n");
+
+  const cursors = [
+    text.indexOf("Demo"),
+    text.indexOf("Quoted"),
+    text.indexOf("one")
+  ].map((pos) => ({ anchor: pos, head: pos }));
+  const editor = createMockEditor(text, cursors);
+
+  let history: EditorHistory | undefined;
+  history = expandWithHistory(history, editor, allRules);
+  assert.deepEqual(selectedTexts(editor), ["Demo", "Quoted", "one"]);
+
+  history = expandWithHistory(history, editor, allRules);
+  assert.deepEqual(selectedTexts(editor), ["Demo Note", "Quoted body", "cell one"]);
+
+  history = expandWithHistory(history, editor, allRules);
+  assert.deepEqual(selectedTexts(editor), ["title: Demo Note", "> Quoted body", "| cell one |"]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["Demo Note", "Quoted body", "cell one"]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["Demo", "Quoted", "one"]);
+});
