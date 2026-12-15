@@ -174,3 +174,36 @@ test("shrinkWithHistory collapses a manual selection to its head when no history
   shrinkWithHistory(undefined, backwardEditor);
   assert.deepEqual(backwardEditor.current, [{ anchor: 2, head: 2 }]);
 });
+
+test("supports multi-cursor expand and shrink across links, embeds, Obsidian comments, and nested tags", () => {
+  const text = "See [docs](url) and ![[Note|Alias]] with %%secret note%% under #proj/sub/tag.";
+  const cursors = [
+    text.indexOf("docs"),
+    text.indexOf("Note"),
+    text.indexOf("secret"),
+    text.indexOf("sub")
+  ].map((pos) => ({ anchor: pos, head: pos }));
+  const editor = createMockEditor(text, cursors);
+
+  let history: EditorHistory | undefined;
+  history = expandWithHistory(history, editor, allRules);
+  assert.deepEqual(selectedTexts(editor), ["docs", "Note", "secret", "sub"]);
+
+  history = expandWithHistory(history, editor, allRules);
+  assert.deepEqual(selectedTexts(editor), ["[docs]", "Note|Alias", "secret note", "#proj/sub/tag"]);
+
+  history = expandWithHistory(history, editor, allRules);
+  assert.deepEqual(selectedTexts(editor), [
+    "[docs](url)",
+    "[[Note|Alias]]",
+    "%%secret note%%",
+    " #proj/sub/tag."
+  ]);
+
+  // Shrink restores every cursor step cleanly
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["[docs]", "Note|Alias", "secret note", "#proj/sub/tag"]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["docs", "Note", "secret", "sub"]);
+});

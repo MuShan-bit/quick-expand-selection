@@ -2500,9 +2500,11 @@ const ASYMMETRIC_CLOSING_TO_OPENING = {
     "”": "“",
     "’": "‘"
 };
-function addAsymmetricPairRanges(text, scope, range, skippedSpans = []) {
+function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeMarkdownLinks = false) {
     const ranges = [];
     const stack = [];
+    // Maps offset immediately after `]` to the matching `[` openIndex for Markdown links/images
+    const bracketOpenByAfterClose = new Map();
     let spanIndex = 0;
     for (let index = scope.from; index < scope.to; index += 1) {
         while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= index) {
@@ -2548,13 +2550,199 @@ function addAsymmetricPairRanges(text, scope, range, skippedSpans = []) {
                 text[index - 1] === "]";
             if (isOuterOfWikilink) {
                 pushPairWithInner(ranges, openIndex, openIndex + 2, index - 1, index + 1, range);
+                // Obsidian embed: ![[Note|Alias]]
+                if (includeMarkdownLinks &&
+                    openIndex > scope.from &&
+                    text[openIndex - 1] === "!" &&
+                    !isEscaped(text, openIndex - 1)) {
+                    const embedOuter = { from: openIndex - 1, to: index + 1 };
+                    if (rangeContains(embedOuter, range))
+                        ranges.push(embedOuter);
+                }
                 break;
             }
             pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+            if (includeMarkdownLinks) {
+                if (opening === "[") {
+                    bracketOpenByAfterClose.set(index + 1, openIndex);
+                }
+                else if (opening === "(") {
+                    const linkBracketOpen = bracketOpenByAfterClose.get(openIndex);
+                    if (linkBracketOpen !== undefined) {
+                        const hasLeadingBang = linkBracketOpen > scope.from &&
+                            text[linkBracketOpen - 1] === "!" &&
+                            !isEscaped(text, linkBracketOpen - 1);
+                        const fullStart = hasLeadingBang ? linkBracketOpen - 1 : linkBracketOpen;
+                        const fullOuter = { from: fullStart, to: index + 1 };
+                        if (rangeContains(fullOuter, range))
+                            ranges.push(fullOuter);
+                    }
+                }
+            }
             break;
         }
     }
     return ranges;
+}
+const OBSIDIAN_TAG_PATTERN = /#([\p{L}\p{M}\p{N}_-]+(?:\/[\p{L}\p{M}\p{N}_-]+)*)/gu;
+const TAG_HAS_NON_DIGIT = /[^\p{N}]/u;
+function isInsideSkippedSpans(pos, end, skippedSpans) {
+    for (let i = 0; i < skippedSpans.length; i += 1) {
+        const span = skippedSpans[i];
+        if (span.from >= end)
+            break;
+        if (span.to > pos)
+            return true;
+    }
+    return false;
+}
+function addObsidianTagRanges(text, scope, range, skippedSpans = []) {
+    const ranges = [];
+    const scopeText = text.slice(scope.from, scope.to);
+    if (!scopeText.includes("#"))
+        return ranges;
+    for (const match of scopeText.matchAll(OBSIDIAN_TAG_PATTERN)) {
+        const tagBody = match[1];
+        if (!TAG_HAS_NON_DIGIT.test(tagBody))
+            continue;
+        const absStart = scope.from + (match.index ?? 0);
+        const absEnd = absStart + match[0].length;
+        if (range.from < absStart || range.to > absEnd)
+            continue;
+        if (isEscaped(text, absStart))
+            continue;
+        if (isInsideSkippedSpans(absStart, absEnd, skippedSpans))
+            continue;
+        if (absStart > 0) {
+            const prevCodePoint = getCodePointBefore(text, absStart);
+            if (isWord(prevCodePoint) ||
+                prevCodePoint === "#" ||
+                prevCodePoint === "/" ||
+                prevCodePoint === "&") {
+                continue;
+            }
+        }
+        // Do not stop mid-tag if immediately followed by another `/` + tag char or word char
+        if (absEnd < text.length && text[absEnd] === "#")
+            continue;
+        ranges.push({ from: absStart, to: absEnd });
+    }
+    return ranges;
+}
+function getObsidianCommentInnerRange(text, openEnd, closeStart, isMultiline) {
+    if (openEnd >= closeStart)
+        return null;
+    if (!isMultiline) {
+        return { from: openEnd, to: closeStart };
+    }
+    let from = openEnd;
+    let to = closeStart;
+    let lead = from;
+    while (lead < to && isInlineWhitespace(text[lead]))
+        lead += 1;
+    if (lead < to && text[lead] === "\r" && lead + 1 < to && text[lead + 1] === "\n") {
+        from = lead + 2;
+    }
+    else if (lead < to && text[lead] === "\n") {
+        from = lead + 1;
+    }
+    let trail = to;
+    while (trail > from && isInlineWhitespace(text[trail - 1]))
+        trail -= 1;
+    if (trail > from && text[trail - 1] === "\n") {
+        to = trail - 1;
+        if (to > from && text[to - 1] === "\r")
+            to -= 1;
+    }
+    if (from >= to)
+        return null;
+    for (let i = from; i < to; i += 1) {
+        if (!isWhitespace(text[i]))
+            return { from, to };
+    }
+    return null;
+}
+function parseObsidianCommentsInMaskedText(text, maskedText, startOffset, endOffset) {
+    const comments = [];
+    let open = -1;
+    let pos = maskedText.indexOf("%%", startOffset);
+    while (pos !== -1 && pos + 2 <= endOffset) {
+        if (isEscaped(text, pos)) {
+            pos = maskedText.indexOf("%%", pos + 1);
+            continue;
+        }
+        if (open === -1) {
+            open = pos;
+            pos = maskedText.indexOf("%%", pos + 2);
+        }
+        else {
+            const closeEnd = pos + 2;
+            const isMultiline = text.slice(open + 2, pos).includes("\n");
+            const innerRange = getObsidianCommentInnerRange(text, open + 2, pos, isMultiline);
+            comments.push({
+                from: open,
+                to: closeEnd,
+                innerRange,
+                isMultiline
+            });
+            open = -1;
+            pos = maskedText.indexOf("%%", closeEnd);
+        }
+    }
+    return comments;
+}
+function getDocumentObsidianComments(context) {
+    if (!context.obsidianComments) {
+        if (!context.text.includes("%%")) {
+            context.obsidianComments = [];
+        }
+        else {
+            const excluded = [
+                ...context.fences.map((fence) => fence.range),
+                ...(context.frontmatter ? [context.frontmatter.range] : []),
+                ...getDocumentInlineCodeSpans(context)
+            ];
+            const masked = maskRanges(context.text, excluded);
+            context.obsidianComments = parseObsidianCommentsInMaskedText(context.text, masked, 0, context.text.length);
+        }
+    }
+    return context.obsidianComments;
+}
+function isLineObsidianCommentDelimiter(context, lineIndex) {
+    if (lineIndex < 0 || lineIndex >= context.lines.length)
+        return false;
+    const line = context.lines[lineIndex];
+    if (!/^\s*%%\s*\r?$/u.test(line.text))
+        return false;
+    const comments = getDocumentObsidianComments(context);
+    for (const comment of comments) {
+        if (!comment.isMultiline)
+            continue;
+        if ((comment.from >= line.start && comment.from <= line.end) ||
+            (comment.to >= line.start && comment.to <= line.end)) {
+            return true;
+        }
+    }
+    return false;
+}
+function findContainingMultilineObsidianCommentRanges(context, range) {
+    const comments = getDocumentObsidianComments(context);
+    if (comments.length === 0)
+        return [];
+    const ranges = [];
+    for (const comment of comments) {
+        if (!comment.isMultiline)
+            continue;
+        if (comment.from > range.from)
+            break;
+        if (!rangeContains(comment, range))
+            continue;
+        if (comment.innerRange && rangeContains(comment.innerRange, range)) {
+            ranges.push(comment.innerRange);
+        }
+        ranges.push({ from: comment.from, to: comment.to });
+    }
+    return sortRangesInnermostFirst(ranges);
 }
 function addInlineMarkdownDelimiterRanges(text, scope, range, skippedSpans = [], skipListMarker = true) {
     const ranges = [];
@@ -2677,17 +2865,34 @@ function getOverlappingSpans(spans, scope) {
     }
     return overlapping;
 }
-function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true, scope = { from: 0, to: text.length }, skipListMarker = true, includeInlineCode = true, documentInlineCodeSpans) {
+function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true, scope = { from: 0, to: text.length }, skipListMarker = true, includeInlineCode = true, documentInlineCodeSpans, documentObsidianComments) {
     if (!includeMarkdownDelimiters) {
-        return sortRangesInnermostFirst(addAsymmetricPairRanges(text, scope, range));
+        return sortRangesInnermostFirst(addAsymmetricPairRanges(text, scope, range, [], false));
     }
     const inlineCodeSpans = includeInlineCode
         ? documentInlineCodeSpans
             ? getOverlappingSpans(documentInlineCodeSpans, scope)
             : findInlineCodeSpansInScope(text, scope)
         : [];
-    const ranges = addAsymmetricPairRanges(text, scope, range, inlineCodeSpans);
+    const ranges = addAsymmetricPairRanges(text, scope, range, inlineCodeSpans, includeInlineCode);
     ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, inlineCodeSpans, skipListMarker));
+    if (includeInlineCode) {
+        ranges.push(...addObsidianTagRanges(text, scope, range, inlineCodeSpans));
+        // Single-line Obsidian comments `%%...%%` participate with inline pairs innermost-first
+        const comments = documentObsidianComments
+            ? documentObsidianComments.filter((comment) => !comment.isMultiline && comment.to > scope.from && comment.from < scope.to)
+            : text.slice(scope.from, scope.to).includes("%%")
+                ? parseObsidianCommentsInMaskedText(text, maskRanges(text, inlineCodeSpans), scope.from, scope.to).filter((comment) => !comment.isMultiline)
+                : [];
+        for (const comment of comments) {
+            if (comment.innerRange && rangeContains(comment.innerRange, range)) {
+                ranges.push(comment.innerRange);
+            }
+            const outer = { from: comment.from, to: comment.to };
+            if (rangeContains(outer, range))
+                ranges.push(outer);
+        }
+    }
     for (const span of inlineCodeSpans) {
         pushPairWithInner(ranges, span.from, span.contentFrom, span.contentTo, span.to, range);
     }
@@ -2856,13 +3061,14 @@ function findContainingLatexRanges(context, range) {
     return containing;
 }
 
-function isParagraphBoundaryLine(context, lineIndex) {
+function isParagraphBoundaryLine(context, lineIndex, includeObsidianComments = true) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
         return true;
     return (isBlankLine(context.lines[lineIndex].text) ||
         isLineInsideFence(context.fences, lineIndex) ||
         isLineInsideFrontmatter(context.frontmatter, lineIndex) ||
-        headingLevelAt(context, lineIndex) !== null);
+        headingLevelAt(context, lineIndex) !== null ||
+        (includeObsidianComments && isLineObsidianCommentDelimiter(context, lineIndex)));
 }
 function isStandaloneBlankLine(context, lineIndex) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
@@ -2871,7 +3077,7 @@ function isStandaloneBlankLine(context, lineIndex) {
         !isLineInsideFence(context.fences, lineIndex) &&
         !isLineInsideFrontmatter(context.frontmatter, lineIndex));
 }
-function expandParagraph(context, range) {
+function expandParagraph(context, range, includeObsidianComments = true) {
     const { text, lines } = context;
     if (lines.length === 0)
         return null;
@@ -2887,7 +3093,10 @@ function expandParagraph(context, range) {
         const standaloneBlank = blank && !insideFenceOrFm;
         if (!standaloneBlank)
             allBlank = false;
-        if (blank || insideFenceOrFm || headingLevelAt(context, lineIndex) !== null) {
+        if (blank ||
+            insideFenceOrFm ||
+            headingLevelAt(context, lineIndex) !== null ||
+            (includeObsidianComments && isLineObsidianCommentDelimiter(context, lineIndex))) {
             hasBoundary = true;
         }
         if (!allBlank && hasBoundary)
@@ -2907,10 +3116,12 @@ function expandParagraph(context, range) {
         return null;
     let first = startLine;
     let last = endLine;
-    while (first > 0 && !isParagraphBoundaryLine(context, first - 1))
+    while (first > 0 && !isParagraphBoundaryLine(context, first - 1, includeObsidianComments))
         first -= 1;
-    while (last + 1 < lines.length && !isParagraphBoundaryLine(context, last + 1))
+    while (last + 1 < lines.length &&
+        !isParagraphBoundaryLine(context, last + 1, includeObsidianComments)) {
         last += 1;
+    }
     return { from: lines[first].start, to: lines[last].end };
 }
 function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedContext) {
@@ -2929,6 +3140,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     const headings = rules.heading ? getDocumentHeadings(context) : [];
     const headingIdx = rules.heading ? findHeadingIndexAtOrBefore(headings, lineIndex) : -1;
     const isOnHeadingLine = headingIdx !== -1 && headings[headingIdx].line === lineIndex;
+    const multilineCommentRanges = rules.pairs && !fenceContext ? findContainingMultilineObsidianCommentRanges(context, current) : [];
     const headingRanges = [];
     for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
         headingRanges.push(headings[idx].range);
@@ -2966,7 +3178,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
-            candidates.push(expandParagraph(context, current));
+            candidates.push(expandParagraph(context, current, rules.pairs));
         }
     }
     else if (listStructure && listItem && currentLine) {
@@ -2982,7 +3194,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 };
                 if (rangeContains(itemContentScope, current)) {
                     if (rules.pairs) {
-                        candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope, true, true, getDocumentInlineCodeSpans(context)));
+                        candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
                     }
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));
                 }
@@ -2998,7 +3210,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             }
             if (rules.line) {
                 candidates.push(getCodeLineRange(text, current));
-                candidates.push(expandParagraph(context, current));
+                candidates.push(expandParagraph(context, current, rules.pairs));
             }
         }
     }
@@ -3007,7 +3219,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         if (rangeContains(headingLineScope, current)) {
             if (current.from !== current.to) {
                 if (rules.pairs) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope, true, true, getDocumentInlineCodeSpans(context)));
+                    candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
                 }
                 candidates.push(expandWordRun(text, current, context.lineGraphemes));
             }
@@ -3015,18 +3227,18 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
-            candidates.push(expandParagraph(context, current));
+            candidates.push(expandParagraph(context, current, rules.pairs));
         }
     }
     else {
-        const paragraphRange = expandParagraph(context, current);
+        const paragraphRange = expandParagraph(context, current, rules.pairs);
         const endOffset = current.to > current.from ? current.to - 1 : current.from;
         const isSingleLine = lineNumberAt(text, endOffset, context.lines) === lineIndex;
         if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
             const paragraphScope = paragraphRange ??
                 (currentLine ? { from: currentLine.start, to: currentLine.end } : { from: 0, to: text.length });
             if (rules.pairs) {
-                candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope, true, true, getDocumentInlineCodeSpans(context)));
+                candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
             }
             candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
             candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
@@ -3035,11 +3247,23 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         }
         if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
-            candidates.push(paragraphRange);
+        }
+        const blockCandidates = [];
+        if (rules.line && paragraphRange) {
+            blockCandidates.push(paragraphRange);
+        }
+        if (multilineCommentRanges.length > 0) {
+            blockCandidates.push(...multilineCommentRanges);
+        }
+        if (blockCandidates.length > 0) {
+            candidates.push(...sortRangesInnermostFirst(blockCandidates));
         }
         if (listStructure) {
             candidates.push(...getContainingListRangesForNonItemLine(context, listStructure, current));
         }
+    }
+    if (multilineCommentRanges.length > 0) {
+        candidates.push(...multilineCommentRanges);
     }
     if (headingRanges.length > 0) {
         candidates.push(...headingRanges);

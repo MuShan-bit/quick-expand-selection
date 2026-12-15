@@ -2855,3 +2855,180 @@ test("defaults missing pairs rule to true for backward compatibility with v1.1.1
   const next = expandSelection(text, at(text, "bold"), legacySavedRules);
   assert.equal(selected(text, next), "bold text");
 });
+
+test("expands Markdown links, images, and Obsidian embeds inner-then-outer", () => {
+  // Markdown link from text: text -> [text] -> [text](url)
+  const linkDoc = "Visit [Obsidian docs](https://help.obsidian.md) today.";
+  assert.deepEqual(expandSteps(linkDoc, { anchor: linkDoc.indexOf("Obsidian"), head: linkDoc.indexOf("Obsidian") }), [
+    "Obsidian",
+    "Obsidian docs",
+    "[Obsidian docs]",
+    "[Obsidian docs](https://help.obsidian.md)",
+    " [Obsidian docs](https://help.obsidian.md) ",
+    linkDoc
+  ]);
+
+  // Markdown link from url: url -> (url) -> [text](url)
+  const simpleLink = "See [guide](url) now.";
+  assert.deepEqual(expandSteps(simpleLink, { anchor: simpleLink.indexOf("url"), head: simpleLink.indexOf("url") }), [
+    "url",
+    "(url)",
+    "[guide](url)",
+    " [guide](url) ",
+    simpleLink
+  ]);
+
+  // Nested parens inside link URL
+  const wikiUrl = "Read [Foo](https://en.wikipedia.org/wiki/Foo_(bar)) end.";
+  const barPos = wikiUrl.indexOf("bar");
+  const w1 = expandSelection(wikiUrl, { anchor: barPos, head: barPos }, allRules);
+  const w2 = expandSelection(wikiUrl, { anchor: w1.from, head: w1.to }, allRules);
+  const w3 = expandSelection(wikiUrl, { anchor: w2.from, head: w2.to }, allRules);
+  const w4 = expandSelection(wikiUrl, { anchor: w3.from, head: w3.to }, allRules);
+  const w5 = expandSelection(wikiUrl, { anchor: w4.from, head: w4.to }, allRules);
+  assert.equal(selected(wikiUrl, w1), "bar");
+  assert.equal(selected(wikiUrl, w2), "(bar)");
+  assert.equal(selected(wikiUrl, w3), "https://en.wikipedia.org/wiki/Foo_(bar)");
+  assert.equal(selected(wikiUrl, w4), "(https://en.wikipedia.org/wiki/Foo_(bar))");
+  assert.equal(selected(wikiUrl, w5), "[Foo](https://en.wikipedia.org/wiki/Foo_(bar))");
+
+  // Markdown image: alt -> [alt] -> ![alt](url)
+  const imgDoc = "Here is ![diagram](img.png) inline.";
+  assert.deepEqual(expandSteps(imgDoc, { anchor: imgDoc.indexOf("diagram"), head: imgDoc.indexOf("diagram") }), [
+    "diagram",
+    "[diagram]",
+    "![diagram](img.png)",
+    " ![diagram](img.png) ",
+    imgDoc
+  ]);
+
+  // Linked image: alt -> [alt] -> ![alt](img.png) -> [![alt](img.png)] -> [![alt](img.png)](https://a.b)
+  const linkedImg = "Click [![logo](logo.png)](https://example.com) now.";
+  assert.deepEqual(expandSteps(linkedImg, { anchor: linkedImg.indexOf("logo"), head: linkedImg.indexOf("logo") }), [
+    "logo",
+    "[logo]",
+    "![logo](logo.png)",
+    "[![logo](logo.png)]",
+    "[![logo](logo.png)](https://example.com)",
+    " [![logo](logo.png)](https://example.com) ",
+    linkedImg
+  ]);
+
+  // Obsidian embed: Note|Alias -> [[Note|Alias]] -> ![[Note|Alias]]
+  const embedDoc = "See ![[Note|Alias]] here.";
+  assert.deepEqual(expandSteps(embedDoc, { anchor: embedDoc.indexOf("Note"), head: embedDoc.indexOf("Note") }), [
+    "Note",
+    "Note|Alias",
+    "[[Note|Alias]]",
+    "![[Note|Alias]]",
+    " ![[Note|Alias]] ",
+    embedDoc
+  ]);
+
+  // Escaped bang does not attach to embed or image
+  const escapedBang = "Not \\![[Note]] here.";
+  const escSteps = expandSteps(escapedBang, at(escapedBang, "Note"));
+  assert.ok(escSteps.includes("[[Note]]"));
+  assert.ok(!escSteps.includes("![[Note]]"));
+
+  // LaTeX `$f[x](y)$` must NOT treat `[x](y)` as a Markdown link
+  const latexBrackets = "$f[x](y)$";
+  const latexSteps = expandSteps(latexBrackets, at(latexBrackets, "x"));
+  assert.ok(!latexSteps.includes("[x](y)"));
+});
+
+test("expands Obsidian single-line and multi-line comments (%%...%%) and nested tags (#nested/tag)", () => {
+  // Single-line Obsidian comment: inner -> outer
+  const inlineComment = "Before %%hidden note%% after.";
+  assert.deepEqual(
+    expandSteps(inlineComment, { anchor: inlineComment.indexOf("hidden"), head: inlineComment.indexOf("hidden") }),
+    [
+      "hidden",
+      "hidden note",
+      "%%hidden note%%",
+      " %%hidden note%% ",
+      inlineComment
+    ]
+  );
+
+  // Single-line comment composed with surrounding brackets
+  const nestedComment = "Text (%%secret idea%%) end.";
+  assert.deepEqual(
+    expandSteps(nestedComment, { anchor: nestedComment.indexOf("secret"), head: nestedComment.indexOf("secret") }),
+    [
+      "secret",
+      "secret idea",
+      "%%secret idea%%",
+      "(%%secret idea%%)",
+      " (%%secret idea%%) ",
+      nestedComment
+    ]
+  );
+
+  // Multi-line Obsidian comment with internal blank line
+  const multilineComment = "# Title\n\n%%\npara one\n\npara two\n%%\n\nafter";
+  const p1Pos = multilineComment.indexOf("one");
+  assert.deepEqual(expandSteps(multilineComment, { anchor: p1Pos, head: p1Pos }), [
+    "one",
+    " one",
+    "para one",
+    "para one\n\npara two",
+    "%%\npara one\n\npara two\n%%",
+    multilineComment
+  ]);
+
+  // Multi-line Obsidian comment adjacent to surrounding text
+  const adjacentComment = "before\n%%\nline 1\nline 2\n%%\nafter";
+  const l1Pos = adjacentComment.indexOf("line 1");
+  assert.deepEqual(expandSteps(adjacentComment, { anchor: l1Pos, head: l1Pos }), [
+    "line",
+    "line ",
+    "line 1",
+    "line 1\nline 2",
+    "%%\nline 1\nline 2\n%%",
+    adjacentComment
+  ]);
+
+  // Comments inside inline code or fenced code are ignored
+  const codeComment = "Use `%%literal%%` here.";
+  assert.deepEqual(expandSteps(codeComment, at(codeComment, "literal")), [
+    "%%literal%%",
+    "`%%literal%%`",
+    " `%%literal%%` ",
+    codeComment
+  ]);
+
+  // Obsidian nested tags: word -> full #nested/tag without being truncated at '/'
+  const nestedTagDoc = "Filed under #project/obsidian/plugin today.";
+  assert.deepEqual(
+    expandSteps(nestedTagDoc, { anchor: nestedTagDoc.indexOf("obsidian"), head: nestedTagDoc.indexOf("obsidian") }),
+    [
+      "obsidian",
+      "#project/obsidian/plugin",
+      " #project/obsidian/plugin ",
+      nestedTagDoc
+    ]
+  );
+
+  // CJK nested tag and hyphenated/alphanumeric tags
+  const cjkTagDoc = "分类 #知识库/2026-笔记/v2 完成";
+  assert.equal(
+    selected(cjkTagDoc, expandSelection(cjkTagDoc, at(cjkTagDoc, "笔记"), allRules)),
+    "#知识库/2026-笔记/v2"
+  );
+
+  // Pure numeric `#1984`, URL fragment `https://a.com/#frag`, HTML entity `&#123;`, and inline code `#a/b` are NOT tags
+  const nonTags = "Issue #1984 and https://a.com/#frag and `#code/tag` end.";
+  assert.notEqual(selected(nonTags, expandSelection(nonTags, at(nonTags, "1984"), allRules)), "#1984");
+  assert.notEqual(selected(nonTags, expandSelection(nonTags, at(nonTags, "frag"), allRules)), "#frag");
+  assert.equal(selected(nonTags, expandSelection(nonTags, at(nonTags, "code"), allRules)), "#code/tag");
+
+  // Respects rules.pairs: false
+  const noPairs: SelectionRules = { ...allRules, pairs: false };
+  const noPairTagSteps = expandSteps(nestedTagDoc, at(nestedTagDoc, "obsidian"), 12);
+  assert.ok(noPairTagSteps.includes("#project/obsidian/plugin"));
+  assert.notEqual(
+    selected(nestedTagDoc, expandSelection(nestedTagDoc, at(nestedTagDoc, "obsidian"), noPairs)),
+    "#project/obsidian/plugin"
+  );
+});
