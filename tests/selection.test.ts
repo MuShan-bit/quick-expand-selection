@@ -1293,6 +1293,139 @@ test("refines inline code span flush on quote depth drop, list continuations, HT
   assert.equal(selected(lazyListSpan, fromCont1), "a\nb");
   assert.equal(selected(lazyListSpan, fromCont2), "(a\nb)");
   assert.equal(selected(lazyListSpan, fromCont3), "`(a\nb)`");
+
+  // Indented multi-line inline code span inside a list item is also symmetric from marker & continuation lines
+  const indentedListSpan = "- foo `(a\n  b)` bar";
+  assert.equal(selected(indentedListSpan, expandSelection(indentedListSpan, at(indentedListSpan, "a"), allRules)), "a\n  b");
+  assert.equal(selected(indentedListSpan, expandSelection(indentedListSpan, at(indentedListSpan, "b"), allRules)), "a\n  b");
+
+  // 6. Loose lists & nested lists after blank lines must NOT be misclassified as 4-space indented code
+  const looseTabChild = "- parent\n\n\t- child `$x$`";
+  const looseTabStep1 = expandSelection(looseTabChild, at(looseTabChild, "x"), allRules);
+  const looseTabStep2 = expandSelection(
+    looseTabChild,
+    { anchor: looseTabStep1.from, head: looseTabStep1.to },
+    allRules
+  );
+  assert.equal(selected(looseTabChild, looseTabStep1), "$x$");
+  assert.equal(selected(looseTabChild, looseTabStep2), "`$x$`");
+
+  const looseOrderedPara = "10. item\n\n    para `b`";
+  assert.equal(
+    selected(looseOrderedPara, expandSelection(looseOrderedPara, at(looseOrderedPara, "b"), allRules)),
+    "`b`"
+  );
+
+  const looseNestedTabPara = "- outer\n\t- inner `a\n\n\t  para `b`";
+  assert.equal(
+    selected(looseNestedTabPara, expandSelection(looseNestedTabPara, at(looseNestedTabPara, "b"), allRules)),
+    "`b`"
+  );
+
+  const looseDeepList = "- l1\n  - l2\n\n    - l3 `foo`";
+  assert.equal(
+    selected(looseDeepList, expandSelection(looseDeepList, at(looseDeepList, "foo"), allRules)),
+    "`foo`"
+  );
+
+  // 7. Type 1-5 HTML blocks inside blockquotes terminate on blank lines; standalone '>' lines inside HTML work
+  const quoteHtmlComment = "> <!-- unclosed\n\n> `$x$`";
+  const qhc1 = expandSelection(quoteHtmlComment, at(quoteHtmlComment, "x"), allRules);
+  const qhc2 = expandSelection(quoteHtmlComment, { anchor: qhc1.from, head: qhc1.to }, allRules);
+  assert.equal(selected(quoteHtmlComment, qhc1), "$x$");
+  assert.equal(selected(quoteHtmlComment, qhc2), "`$x$`");
+
+  const quoteHtmlPre = "> <pre>\n> code\n\n> `$x$`";
+  const qhp1 = expandSelection(quoteHtmlPre, at(quoteHtmlPre, "x"), allRules);
+  const qhp2 = expandSelection(quoteHtmlPre, { anchor: qhp1.from, head: qhp1.to }, allRules);
+  assert.equal(selected(quoteHtmlPre, qhp1), "$x$");
+  assert.equal(selected(quoteHtmlPre, qhp2), "`$x$`");
+
+  const doctypeMultiLine = "<!DOCTYPE html\n>\npara `$x$`";
+  const dt1 = expandSelection(doctypeMultiLine, at(doctypeMultiLine, "x"), allRules);
+  const dt2 = expandSelection(doctypeMultiLine, { anchor: dt1.from, head: dt1.to }, allRules);
+  assert.equal(selected(doctypeMultiLine, dt1), "$x$");
+  assert.equal(selected(doctypeMultiLine, dt2), "`$x$`");
+
+  const divMultiLineOpenTag = '<div\n  class="a"\n>\nraw `a\n$x$ and `b\n</div>';
+  assert.equal(
+    selected(divMultiLineOpenTag, expandSelection(divMultiLineOpenTag, at(divMultiLineOpenTag, "x"), allRules)),
+    "$x$"
+  );
+
+  // Bare slash tag `<p/foo>` is NOT a Type 6 HTML block
+  const bareSlashTag = "para `a\n<p/foo> $x$ and `b";
+  assert.notEqual(
+    selected(bareSlashTag, expandSelection(bareSlashTag, at(bareSlashTag, "x"), allRules)),
+    "$x$"
+  );
+
+  // 8. Cross-line code spans closing on a list-like line must not corrupt subsequent code spans on that line
+  const afterCrossSpan1 = "para `a\n    - item` and `baz`";
+  assert.equal(
+    selected(afterCrossSpan1, expandSelection(afterCrossSpan1, at(afterCrossSpan1, "baz"), allRules)),
+    "`baz`"
+  );
+
+  const afterCrossSpan2 = "para `a\n    - item` and (`baz`)";
+  const ac2Step1 = expandSelection(afterCrossSpan2, at(afterCrossSpan2, "baz"), allRules);
+  const ac2Step2 = expandSelection(afterCrossSpan2, { anchor: ac2Step1.from, head: ac2Step1.to }, allRules);
+  assert.equal(selected(afterCrossSpan2, ac2Step1), "`baz`");
+  assert.equal(selected(afterCrossSpan2, ac2Step2), "(`baz`)");
+
+  const afterCrossSpan3 = "- foo `a\n  2. bar` and `baz`";
+  assert.equal(
+    selected(afterCrossSpan3, expandSelection(afterCrossSpan3, at(afterCrossSpan3, "baz"), allRules)),
+    "`baz`"
+  );
+
+  // 9. 4-space indented pipe rows are NOT GFM tables, and same-row cross-cell backticks do not leak
+  const indentedTableCode = "    | Col 1 | Col 2 |\n    | --- | --- |\n    | `a` | $x$ |";
+  assert.equal(
+    selected(indentedTableCode, expandSelection(indentedTableCode, at(indentedTableCode, "x"), allRules)),
+    "$x$"
+  );
+
+  const indentedTableInPara = "para `a\n    | Col 1 | Col 2 |\n    | --- | --- |\nbar $x$ and `b";
+  assert.notEqual(
+    selected(indentedTableInPara, expandSelection(indentedTableInPara, at(indentedTableInPara, "x"), allRules)),
+    "$x$"
+  );
+
+  const crossCellTable = "| Col 1 | Col 2 | Col 3 |\n| --- | --- | --- |\n| `a | $x$ | `b |";
+  assert.equal(
+    selected(crossCellTable, expandSelection(crossCellTable, at(crossCellTable, "x"), allRules)),
+    "$x$"
+  );
+
+  // 10. Tab-indented nested lists and tab-after-marker list items flush properly
+  const spaceTabNested = "- foo `a\n  \t- nested $x$ and `b";
+  assert.equal(
+    selected(spaceTabNested, expandSelection(spaceTabNested, at(spaceTabNested, "x"), allRules)),
+    "$x$"
+  );
+
+  const orderedSpaceTabNested = "1. foo `a\n   \t- nested $x$ and `b";
+  assert.equal(
+    selected(
+      orderedSpaceTabNested,
+      expandSelection(orderedSpaceTabNested, at(orderedSpaceTabNested, "x"), allRules)
+    ),
+    "$x$"
+  );
+
+  const tabAfterMarker = "-\tfoo `a\n    - bar $x$ and `b";
+  assert.equal(
+    selected(tabAfterMarker, expandSelection(tabAfterMarker, at(tabAfterMarker, "x"), allRules)),
+    "$x$"
+  );
+
+  // CRLF table + quote drop
+  const crlfQuoteDrop = ">> foo `a\r\n2. bar $x$ and `b";
+  assert.equal(
+    selected(crlfQuoteDrop, expandSelection(crlfQuoteDrop, at(crlfQuoteDrop, "x"), allRules)),
+    "$x$"
+  );
 });
 
 test("selects full emoji grapheme clusters without splitting surrogate pairs or ZWJ sequences", () => {
