@@ -19,7 +19,7 @@ import { isLineInsideFence } from "./code";
 import { isLineInsideFrontmatter } from "./document";
 import { ATX_HEADING_LINE } from "./heading";
 import { getListInfo, getVisualIndentWidth, THEMATIC_BREAK_LINE } from "./list";
-import { parseBlockquoteLinePrefix } from "./blockquote";
+import { CALLOUT_HEADER, parseBlockquoteLinePrefix } from "./blockquote";
 
 function hasUnescapedPipe(lineText: string): boolean {
   for (let i = 0; i < lineText.length; i += 1) {
@@ -156,7 +156,8 @@ function parseTableStructure(context: DocumentContext): TableStructure {
     if (
       ATX_HEADING_LINE.test(headerQuote.innerText) ||
       THEMATIC_BREAK_LINE.test(headerQuote.innerText) ||
-      getListInfo(headerQuote.innerText) !== null
+      getListInfo(headerQuote.innerText) !== null ||
+      (headerQuote.quoteDepth > 0 && CALLOUT_HEADER.test(headerQuote.innerText.trimEnd()))
     ) {
       continue;
     }

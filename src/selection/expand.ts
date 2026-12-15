@@ -41,6 +41,7 @@ import {
   getBlockquoteBlockRangesForLine,
   getBlockquoteExpansionRanges,
   getBlockquoteLineContentScope,
+  getBlockquoteParagraphScope,
   getDocumentBlockquoteStructure
 } from "./blockquote";
 import { getDocumentTableStructure, getTableExpansionRanges } from "./table";
@@ -352,23 +353,26 @@ export function expandSelection(
     const blockquoteRanges = getBlockquoteExpansionRanges(context, blockquoteStructure, current);
     if (blockquoteRanges.some((range) => rangeContains(range, current))) {
       if (current.from !== current.to) {
-        const block = blockquoteStructure.blocks[blockquoteLineInfo.blockIndex];
-        const quoteBlockScope = {
-          from: context.lines[block.startLine].start,
-          to: context.lines[block.endLine].end
-        };
         const lineContentScope = getBlockquoteLineContentScope(
           context,
           blockquoteStructure,
           lineIndex
         );
-        if (rules.pairs) {
+        const quotePairScope = getBlockquoteParagraphScope(
+          context,
+          blockquoteStructure,
+          lineIndex,
+          (idx) =>
+            (rules.table && tableStructure?.lineToRow[idx] !== null) ||
+            (rules.pairs && isLineObsidianCommentDelimiter(context, idx))
+        );
+        if (rules.pairs && quotePairScope && rangeContains(quotePairScope, current)) {
           candidates.push(
             ...addSurroundingPairRanges(
               text,
               current,
               true,
-              quoteBlockScope,
+              quotePairScope,
               true,
               true,
               getDocumentInlineCodeSpans(context),

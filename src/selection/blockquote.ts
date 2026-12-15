@@ -10,7 +10,7 @@ import { isLineInsideFence } from "./code";
 import { isLineInsideFrontmatter } from "./document";
 
 const BLOCKQUOTE_PREFIX = /^ {0,3}>[ \t]?/u;
-const CALLOUT_HEADER = /^\[!([^\s\]\r\n]+)\]([+-])?(?:[ \t]+.*)?$/u;
+export const CALLOUT_HEADER = /^\[!([^\s\]\r\n]+)\]([+-])?(?:[ \t]+.*)?$/u;
 
 export function parseBlockquoteLinePrefix(lineText: string): {
   quoteDepth: number;
@@ -106,6 +106,49 @@ export function getBlockquoteLineContentScope(
   const to = getLineContentEnd(line);
   if (from >= to) return null;
   return { from, to };
+}
+
+export function getBlockquoteParagraphScope(
+  context: DocumentContext,
+  structure: BlockquoteStructure,
+  lineIndex: number,
+  isExcludedLine?: (index: number) => boolean
+): TextRange | null {
+  const lineInfo = structure.lineInfos[lineIndex];
+  if (!lineInfo) return null;
+  const block = structure.blocks[lineInfo.blockIndex];
+  if (!block) return null;
+
+  const currentContent = getBlockquoteLineContentScope(context, structure, lineIndex);
+  if (!currentContent) return null;
+  if (isExcludedLine?.(lineIndex)) return null;
+
+  // Keep callout header lines isolated from callout body lines
+  if (block.isCallout && lineIndex === block.startLine) {
+    return currentContent;
+  }
+
+  const minLine = block.isCallout ? block.startLine + 1 : block.startLine;
+  const maxLine = block.endLine;
+  const canJoin = (idx: number): boolean => {
+    const info = structure.lineInfos[idx];
+    if (!info || info.blockIndex !== lineInfo.blockIndex || info.quoteDepth !== lineInfo.quoteDepth) {
+      return false;
+    }
+    if (isExcludedLine?.(idx)) return false;
+    return getBlockquoteLineContentScope(context, structure, idx) !== null;
+  };
+
+  let first = lineIndex;
+  while (first > minLine && canJoin(first - 1)) first -= 1;
+  let last = lineIndex;
+  while (last < maxLine && canJoin(last + 1)) last += 1;
+
+  const firstInfo = structure.lineInfos[first]!;
+  return {
+    from: context.lines[first].start + firstInfo.prefixLength,
+    to: getLineContentEnd(context.lines[last])
+  };
 }
 
 export function getBlockquoteBlockRangesForLine(

@@ -1055,6 +1055,55 @@ function parseFrontmatter(lines, textLength) {
 function isLineInsideFrontmatter(frontmatter, lineIndex) {
     return frontmatter !== null && lineIndex <= frontmatter.endLine;
 }
+function updateYamlFlowDepth(lineText, initialDepth) {
+    let depth = initialDepth;
+    let quote = null;
+    for (let i = 0; i < lineText.length; i += 1) {
+        const ch = lineText[i];
+        if (quote === '"') {
+            if (ch === "\\") {
+                i += 1;
+            }
+            else if (ch === '"') {
+                quote = null;
+            }
+            continue;
+        }
+        if (quote === "'") {
+            if (ch === "'" && lineText[i + 1] === "'") {
+                i += 1;
+            }
+            else if (ch === "'") {
+                quote = null;
+            }
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            quote = ch;
+        }
+        else if (ch === "#" && (i === 0 || isInlineWhitespace(lineText[i - 1]))) {
+            break;
+        }
+        else if (ch === "[" || ch === "{") {
+            depth += 1;
+        }
+        else if (ch === "]" || ch === "}") {
+            depth = Math.max(0, depth - 1);
+        }
+    }
+    return depth;
+}
+function findBalancedFlowCloseLine(lines, startLine, lastContentLine, initialDepth) {
+    let depth = initialDepth;
+    for (let idx = startLine; idx <= lastContentLine; idx += 1) {
+        const raw = lines[idx].text;
+        const text = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        depth = updateYamlFlowDepth(text, depth);
+        if (depth === 0)
+            return idx;
+    }
+    return null;
+}
 function parseFrontmatterProperties(lines, frontmatter) {
     const properties = [];
     const lastContentLine = frontmatter.endLine - 1;
@@ -1066,28 +1115,38 @@ function parseFrontmatterProperties(lines, frontmatter) {
             continue;
         const restAfterColon = keyMatch[3] ?? "";
         const trimmedRest = restAfterColon.trim();
+        const isCommentOnly = trimmedRest.startsWith("#");
         const isBlockScalar = trimmedRest.length > 0 && YAML_BLOCK_SCALAR_HEADER.test(trimmedRest);
-        const hasInlineValue = trimmedRest.length > 0 && !isBlockScalar;
+        const hasInlineValue = trimmedRest.length > 0 && !isBlockScalar && !isCommentOnly;
         let propEndLine = lineIndex;
-        let cursor = lineIndex + 1;
-        let lastNonBlankContinuation = lineIndex;
-        while (cursor <= lastContentLine) {
-            const nextRaw = lines[cursor].text;
-            const nextText = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
-            if (isBlankLine(nextText)) {
-                cursor += 1;
-                continue;
-            }
-            const isIndented = /^[ \t]+\S/u.test(nextText);
-            const isColumnZeroListItem = !hasInlineValue && /^-(?:[ \t]+|$)/u.test(nextText);
-            if (isIndented || isColumnZeroListItem) {
-                lastNonBlankContinuation = cursor;
-                cursor += 1;
-                continue;
-            }
-            break;
+        const inlineFlowDepth = hasInlineValue ? updateYamlFlowDepth(restAfterColon, 0) : 0;
+        const balancedFlowCloseLine = inlineFlowDepth > 0
+            ? findBalancedFlowCloseLine(lines, lineIndex + 1, lastContentLine, inlineFlowDepth)
+            : null;
+        if (balancedFlowCloseLine !== null) {
+            propEndLine = balancedFlowCloseLine;
         }
-        propEndLine = lastNonBlankContinuation;
+        else {
+            let cursor = lineIndex + 1;
+            let lastNonBlankContinuation = lineIndex;
+            while (cursor <= lastContentLine) {
+                const nextRaw = lines[cursor].text;
+                const nextText = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+                if (isBlankLine(nextText)) {
+                    cursor += 1;
+                    continue;
+                }
+                const isIndented = /^[ \t]+\S/u.test(nextText);
+                const isColumnZeroListItem = !hasInlineValue && /^-(?:[ \t]+|$)/u.test(nextText);
+                if (isIndented || isColumnZeroListItem) {
+                    lastNonBlankContinuation = cursor;
+                    cursor += 1;
+                    continue;
+                }
+                break;
+            }
+            propEndLine = lastNonBlankContinuation;
+        }
         let valueRange = null;
         if (propEndLine > lineIndex) {
             if (hasInlineValue) {
@@ -1171,7 +1230,7 @@ function getFrontmatterExpansionInfo(context, range) {
             if (listItemMatch) {
                 subValueStartOffset = lineText.indexOf(listItemMatch[2], listItemMatch[1].length + 1);
             }
-            else if (nestedKeyMatch) {
+            else if (nestedKeyMatch && !nestedKeyMatch[3].trimStart().startsWith("#")) {
                 const colonIdx = lineText.indexOf(":", nestedKeyMatch[1].length);
                 let valueOffset = colonIdx + 1;
                 while (valueOffset < lineText.length && isInlineWhitespace(lineText[valueOffset])) {
@@ -2135,6 +2194,45 @@ function getBlockquoteLineContentScope(context, structure, lineIndex) {
         return null;
     return { from, to };
 }
+function getBlockquoteParagraphScope(context, structure, lineIndex, isExcludedLine) {
+    const lineInfo = structure.lineInfos[lineIndex];
+    if (!lineInfo)
+        return null;
+    const block = structure.blocks[lineInfo.blockIndex];
+    if (!block)
+        return null;
+    const currentContent = getBlockquoteLineContentScope(context, structure, lineIndex);
+    if (!currentContent)
+        return null;
+    if (isExcludedLine?.(lineIndex))
+        return null;
+    // Keep callout header lines isolated from callout body lines
+    if (block.isCallout && lineIndex === block.startLine) {
+        return currentContent;
+    }
+    const minLine = block.isCallout ? block.startLine + 1 : block.startLine;
+    const maxLine = block.endLine;
+    const canJoin = (idx) => {
+        const info = structure.lineInfos[idx];
+        if (!info || info.blockIndex !== lineInfo.blockIndex || info.quoteDepth !== lineInfo.quoteDepth) {
+            return false;
+        }
+        if (isExcludedLine?.(idx))
+            return false;
+        return getBlockquoteLineContentScope(context, structure, idx) !== null;
+    };
+    let first = lineIndex;
+    while (first > minLine && canJoin(first - 1))
+        first -= 1;
+    let last = lineIndex;
+    while (last < maxLine && canJoin(last + 1))
+        last += 1;
+    const firstInfo = structure.lineInfos[first];
+    return {
+        from: context.lines[first].start + firstInfo.prefixLength,
+        to: getLineContentEnd(context.lines[last])
+    };
+}
 function getBlockquoteBlockRangesForLine(context, structure, lineIndex, range) {
     const lineInfo = structure.lineInfos[lineIndex];
     if (!lineInfo)
@@ -2310,7 +2408,8 @@ function parseTableStructure(context) {
         }
         if (ATX_HEADING_LINE.test(headerQuote.innerText) ||
             THEMATIC_BREAK_LINE.test(headerQuote.innerText) ||
-            getListInfo(headerQuote.innerText) !== null) {
+            getListInfo(headerQuote.innerText) !== null ||
+            (headerQuote.quoteDepth > 0 && CALLOUT_HEADER.test(headerQuote.innerText.trimEnd()))) {
             continue;
         }
         const headerCols = countTableHeaderCells(headerQuote.innerText);
@@ -3917,14 +4016,11 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         const blockquoteRanges = getBlockquoteExpansionRanges(context, blockquoteStructure, current);
         if (blockquoteRanges.some((range) => rangeContains(range, current))) {
             if (current.from !== current.to) {
-                const block = blockquoteStructure.blocks[blockquoteLineInfo.blockIndex];
-                const quoteBlockScope = {
-                    from: context.lines[block.startLine].start,
-                    to: context.lines[block.endLine].end
-                };
                 const lineContentScope = getBlockquoteLineContentScope(context, blockquoteStructure, lineIndex);
-                if (rules.pairs) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, quoteBlockScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+                const quotePairScope = getBlockquoteParagraphScope(context, blockquoteStructure, lineIndex, (idx) => (rules.table && tableStructure?.lineToRow[idx] !== null) ||
+                    (rules.pairs && isLineObsidianCommentDelimiter(context, idx)));
+                if (rules.pairs && quotePairScope && rangeContains(quotePairScope, current)) {
+                    candidates.push(...addSurroundingPairRanges(text, current, true, quotePairScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
                 }
                 if (lineContentScope && rangeContains(lineContentScope, current)) {
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));

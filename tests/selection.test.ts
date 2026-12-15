@@ -3447,4 +3447,119 @@ test("expands YAML frontmatter properties, lists, nested values, and block conte
       crlfFm
     ]
   );
+
+  // YAML comment after key does not break column-0 lists, indented lists, or empty keys
+  const commentColZeroList = "---\ntags: # my tags\n- alpha one\n- beta two\nauthor: Bob\n---\nBody";
+  assert.deepEqual(
+    expandSteps(commentColZeroList, {
+      anchor: commentColZeroList.indexOf("alpha"),
+      head: commentColZeroList.indexOf("alpha")
+    }),
+    [
+      "alpha",
+      "alpha one",
+      "- alpha one",
+      "- alpha one\n- beta two",
+      "tags: # my tags\n- alpha one\n- beta two",
+      "tags: # my tags\n- alpha one\n- beta two\nauthor: Bob",
+      "---\ntags: # my tags\n- alpha one\n- beta two\nauthor: Bob\n---",
+      commentColZeroList
+    ]
+  );
+
+  const commentIndentedList = "---\ntags: # my tags\n  - alpha one\n  - beta two\nauthor: Bob\n---\nBody";
+  assert.deepEqual(
+    expandSteps(commentIndentedList, {
+      anchor: commentIndentedList.indexOf("alpha"),
+      head: commentIndentedList.indexOf("alpha")
+    }),
+    [
+      "alpha",
+      "alpha one",
+      "  - alpha one",
+      "  - alpha one\n  - beta two",
+      "tags: # my tags\n  - alpha one\n  - beta two",
+      "tags: # my tags\n  - alpha one\n  - beta two\nauthor: Bob",
+      "---\ntags: # my tags\n  - alpha one\n  - beta two\nauthor: Bob\n---",
+      commentIndentedList
+    ]
+  );
+
+  // Multi-line YAML flow array with column-0 closing bracket (and unclosed safety)
+  const multilineFlow = "---\ntags: [\n  alpha,\n  beta\n]\nauthor: Bob\n---\nBody";
+  assert.deepEqual(
+    expandSteps(multilineFlow, {
+      anchor: multilineFlow.indexOf("alpha"),
+      head: multilineFlow.indexOf("alpha")
+    }),
+    [
+      "alpha",
+      "  alpha,",
+      "[\n  alpha,\n  beta\n]",
+      "tags: [\n  alpha,\n  beta\n]",
+      "tags: [\n  alpha,\n  beta\n]\nauthor: Bob",
+      "---\ntags: [\n  alpha,\n  beta\n]\nauthor: Bob\n---",
+      multilineFlow
+    ]
+  );
+
+  const unclosedFlow = "---\ntitle: [draft\nauthor: Bob\n---\nBody";
+  assert.deepEqual(
+    expandSteps(unclosedFlow, {
+      anchor: unclosedFlow.indexOf("draft"),
+      head: unclosedFlow.indexOf("draft")
+    }),
+    [
+      "draft",
+      "[draft",
+      "title: [draft",
+      "title: [draft\nauthor: Bob",
+      "---\ntitle: [draft\nauthor: Bob\n---",
+      unclosedFlow
+    ]
+  );
+});
+
+test("isolates blockquote pair scanning across callout, blank quote, nested quote, and table boundaries", () => {
+  // 1. Callout title unmatched delimiter must not leak into callout body
+  const calloutLeak = "> [!note] Title (draft\n> Body line with note)";
+  assert.deepEqual(
+    expandSteps(calloutLeak, { anchor: calloutLeak.indexOf("note)"), head: calloutLeak.indexOf("note)") }),
+    ["note", "Body line with note)", "> Body line with note)", calloutLeak]
+  );
+
+  // 2. Blank `>` line separates quoted paragraphs for pair scanning
+  const blankQuoteSep = "> Para 1 (open\n>\n> Para 2 close)";
+  assert.deepEqual(
+    expandSteps(blankQuoteSep, { anchor: blankQuoteSep.indexOf("open"), head: blankQuoteSep.indexOf("open") }),
+    ["open", "Para 1 (open", "> Para 1 (open", blankQuoteSep]
+  );
+
+  // 3. Outer blockquote unmatched delimiter must not leak into nested `> >` blockquote
+  const nestedLeak = "> Outer 1 (open\n> > Inner close)\n> Outer 2";
+  assert.deepEqual(
+    expandSteps(nestedLeak, { anchor: nestedLeak.indexOf("open"), head: nestedLeak.indexOf("open") }),
+    ["open", "Outer 1 (open", "> Outer 1 (open", nestedLeak]
+  );
+
+  // 4. Outer blockquote unmatched delimiter must not leak into an embedded table
+  const tableLeak = "> Before (open\n> | A | B |\n> | - | - |\n> | close) | x |";
+  assert.deepEqual(
+    expandSteps(tableLeak, { anchor: tableLeak.indexOf("open"), head: tableLeak.indexOf("open") }),
+    ["open", "Before (open", "> Before (open", tableLeak]
+  );
+
+  // 5. Legitimate multi-line pair inside the same quoted paragraph still expands
+  const validMultiLine = "> Start (hello\n> world) end";
+  assert.deepEqual(
+    expandSteps(validMultiLine, { anchor: validMultiLine.indexOf("hello"), head: validMultiLine.indexOf("hello") }),
+    ["hello", "hello\n> world", "(hello\n> world)", validMultiLine]
+  );
+
+  // 6. Callout header containing `|` followed by delimiter-like line is NOT misparsed as a GFM table
+  const calloutWithPipe = "> [!note] A | B\n> --- | ---\n> 1 | 2";
+  assert.deepEqual(
+    expandSteps(calloutWithPipe, { anchor: calloutWithPipe.indexOf("1"), head: calloutWithPipe.indexOf("1") }),
+    ["1", "1 | 2", "> 1 | 2", "> --- | ---\n> 1 | 2", calloutWithPipe]
+  );
 });

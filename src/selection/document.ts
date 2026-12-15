@@ -44,6 +44,56 @@ export function isLineInsideFrontmatter(frontmatter: FrontmatterContext | null, 
   return frontmatter !== null && lineIndex <= frontmatter.endLine;
 }
 
+function updateYamlFlowDepth(lineText: string, initialDepth: number): number {
+  let depth = initialDepth;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < lineText.length; i += 1) {
+    const ch = lineText[i];
+    if (quote === '"') {
+      if (ch === "\\") {
+        i += 1;
+      } else if (ch === '"') {
+        quote = null;
+      }
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'" && lineText[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "#" && (i === 0 || isInlineWhitespace(lineText[i - 1]))) {
+      break;
+    } else if (ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === "]" || ch === "}") {
+      depth = Math.max(0, depth - 1);
+    }
+  }
+  return depth;
+}
+
+function findBalancedFlowCloseLine(
+  lines: readonly LineInfo[],
+  startLine: number,
+  lastContentLine: number,
+  initialDepth: number
+): number | null {
+  let depth = initialDepth;
+  for (let idx = startLine; idx <= lastContentLine; idx += 1) {
+    const raw = lines[idx].text;
+    const text = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    depth = updateYamlFlowDepth(text, depth);
+    if (depth === 0) return idx;
+  }
+  return null;
+}
+
 function parseFrontmatterProperties(
   lines: readonly LineInfo[],
   frontmatter: FrontmatterContext
@@ -59,29 +109,40 @@ function parseFrontmatterProperties(
 
     const restAfterColon = keyMatch[3] ?? "";
     const trimmedRest = restAfterColon.trim();
+    const isCommentOnly = trimmedRest.startsWith("#");
     const isBlockScalar = trimmedRest.length > 0 && YAML_BLOCK_SCALAR_HEADER.test(trimmedRest);
-    const hasInlineValue = trimmedRest.length > 0 && !isBlockScalar;
+    const hasInlineValue = trimmedRest.length > 0 && !isBlockScalar && !isCommentOnly;
 
     let propEndLine = lineIndex;
-    let cursor = lineIndex + 1;
-    let lastNonBlankContinuation = lineIndex;
-    while (cursor <= lastContentLine) {
-      const nextRaw = lines[cursor].text;
-      const nextText = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
-      if (isBlankLine(nextText)) {
-        cursor += 1;
-        continue;
+    const inlineFlowDepth = hasInlineValue ? updateYamlFlowDepth(restAfterColon, 0) : 0;
+    const balancedFlowCloseLine =
+      inlineFlowDepth > 0
+        ? findBalancedFlowCloseLine(lines, lineIndex + 1, lastContentLine, inlineFlowDepth)
+        : null;
+
+    if (balancedFlowCloseLine !== null) {
+      propEndLine = balancedFlowCloseLine;
+    } else {
+      let cursor = lineIndex + 1;
+      let lastNonBlankContinuation = lineIndex;
+      while (cursor <= lastContentLine) {
+        const nextRaw = lines[cursor].text;
+        const nextText = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+        if (isBlankLine(nextText)) {
+          cursor += 1;
+          continue;
+        }
+        const isIndented = /^[ \t]+\S/u.test(nextText);
+        const isColumnZeroListItem = !hasInlineValue && /^-(?:[ \t]+|$)/u.test(nextText);
+        if (isIndented || isColumnZeroListItem) {
+          lastNonBlankContinuation = cursor;
+          cursor += 1;
+          continue;
+        }
+        break;
       }
-      const isIndented = /^[ \t]+\S/u.test(nextText);
-      const isColumnZeroListItem = !hasInlineValue && /^-(?:[ \t]+|$)/u.test(nextText);
-      if (isIndented || isColumnZeroListItem) {
-        lastNonBlankContinuation = cursor;
-        cursor += 1;
-        continue;
-      }
-      break;
+      propEndLine = lastNonBlankContinuation;
     }
-    propEndLine = lastNonBlankContinuation;
 
     let valueRange: TextRange | null = null;
     if (propEndLine > lineIndex) {
@@ -178,7 +239,7 @@ export function getFrontmatterExpansionInfo(
       let subValueStartOffset = -1;
       if (listItemMatch) {
         subValueStartOffset = lineText.indexOf(listItemMatch[2], listItemMatch[1].length + 1);
-      } else if (nestedKeyMatch) {
+      } else if (nestedKeyMatch && !nestedKeyMatch[3].trimStart().startsWith("#")) {
         const colonIdx = lineText.indexOf(":", nestedKeyMatch[1].length);
         let valueOffset = colonIdx + 1;
         while (valueOffset < lineText.length && isInlineWhitespace(lineText[valueOffset])) {

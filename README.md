@@ -127,7 +127,7 @@ Open **Settings → Quick Expand Selection** to enable or disable individual exp
 | **Paragraphs and lines** | On | Expand to the current line, then to the enclosing paragraph. |
 | **List hierarchy** | On | Expand through list-item content, list item with marker, nested list block, and parent list blocks. |
 | **Blockquotes and callouts** | On | Expand through blockquote line content, blockquote line, Obsidian Callout body, and nested blockquote blocks. |
-| **Markdown tables** | On | Expand through table cell content, cell with pipes, table row, and full table block. |
+| **Tables** | On | Expand through table cell content, cell with pipes, table row, and full table block. |
 | **Code blocks** | On | Use IDE-style pair/line/body/fence expansion inside fenced code blocks. |
 | **LaTeX** | On | Recognize inline math (`$...$`, `\(...\)`), display math (`$$...$$`, `\[...\]`), and `\begin{...}...\end{...}` environments. |
 | **Heading hierarchy** | On | Expand the current heading line and progressively through enclosing heading sections. |
