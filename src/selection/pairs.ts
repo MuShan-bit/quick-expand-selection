@@ -1026,11 +1026,13 @@ export function getDocumentObsidianComments(context: DocumentContext): ObsidianC
 
 export function isLineObsidianCommentDelimiter(
   context: DocumentContext,
-  lineIndex: number
+  lineIndex: number,
+  prefixLength = 0
 ): boolean {
   if (lineIndex < 0 || lineIndex >= context.lines.length) return false;
   const line = context.lines[lineIndex];
-  if (!/^\s*%%\s*\r?$/u.test(line.text)) return false;
+  const content = prefixLength > 0 ? line.text.slice(prefixLength) : line.text;
+  if (!/^\s*%%\s*\r?$/u.test(content)) return false;
   const comments = getDocumentObsidianComments(context);
   for (const comment of comments) {
     if (!comment.isMultiline) continue;

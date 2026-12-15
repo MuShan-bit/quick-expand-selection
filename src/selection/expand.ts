@@ -364,7 +364,12 @@ export function expandSelection(
           lineIndex,
           (idx) =>
             (rules.table && tableStructure?.lineToRow[idx] !== null) ||
-            (rules.pairs && isLineObsidianCommentDelimiter(context, idx))
+            (rules.pairs &&
+              isLineObsidianCommentDelimiter(
+                context,
+                idx,
+                blockquoteStructure.lineInfos[idx]?.prefixLength ?? 0
+              ))
         );
         if (rules.pairs && quotePairScope && rangeContains(quotePairScope, current)) {
           candidates.push(

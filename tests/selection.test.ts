@@ -3518,6 +3518,24 @@ test("expands YAML frontmatter properties, lists, nested values, and block conte
       unclosedFlow
     ]
   );
+
+  // Mid-word apostrophe in plain YAML flow scalar does not open single-quoted mode
+  const apostropheFlow = "---\ntags: [don't]\nnote: see 1]\n---\nBody";
+  assert.deepEqual(
+    expandSteps(apostropheFlow, {
+      anchor: apostropheFlow.indexOf("don"),
+      head: apostropheFlow.indexOf("don")
+    }),
+    [
+      "don",
+      "don't",
+      "[don't]",
+      "tags: [don't]",
+      "tags: [don't]\nnote: see 1]",
+      "---\ntags: [don't]\nnote: see 1]\n---",
+      apostropheFlow
+    ]
+  );
 });
 
 test("isolates blockquote pair scanning across callout, blank quote, nested quote, and table boundaries", () => {
@@ -3561,5 +3579,25 @@ test("isolates blockquote pair scanning across callout, blank quote, nested quot
   assert.deepEqual(
     expandSteps(calloutWithPipe, { anchor: calloutWithPipe.indexOf("1"), head: calloutWithPipe.indexOf("1") }),
     ["1", "1 | 2", "> 1 | 2", "> --- | ---\n> 1 | 2", calloutWithPipe]
+  );
+
+  // 7. Blank blockquote separator line with trailing spaces still isolates quoted paragraphs
+  const blankQuoteWithSpaces = "> Para 1 (open\n>   \n> Para 2 close)";
+  assert.deepEqual(
+    expandSteps(blankQuoteWithSpaces, {
+      anchor: blankQuoteWithSpaces.indexOf("open"),
+      head: blankQuoteWithSpaces.indexOf("open")
+    }),
+    ["open", "Para 1 (open", "> Para 1 (open", blankQuoteWithSpaces]
+  );
+
+  // 8. Quoted multiline Obsidian comment delimiter isolates surrounding blockquote lines
+  const quotedComment = "> Before (open\n> %%\n> secret\n> %%\n> After close)";
+  assert.deepEqual(
+    expandSteps(quotedComment, {
+      anchor: quotedComment.indexOf("open"),
+      head: quotedComment.indexOf("open")
+    }),
+    ["open", "Before (open", "> Before (open", quotedComment]
   );
 });

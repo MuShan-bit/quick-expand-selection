@@ -66,7 +66,17 @@ function updateYamlFlowDepth(lineText: string, initialDepth: number): number {
       continue;
     }
     if (ch === '"' || ch === "'") {
-      quote = ch;
+      const prev = i === 0 ? "" : lineText[i - 1];
+      if (
+        i === 0 ||
+        isInlineWhitespace(prev) ||
+        prev === "[" ||
+        prev === "{" ||
+        prev === "," ||
+        prev === ":"
+      ) {
+        quote = ch;
+      }
     } else if (ch === "#" && (i === 0 || isInlineWhitespace(lineText[i - 1]))) {
       break;
     } else if (ch === "[" || ch === "{") {

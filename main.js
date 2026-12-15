@@ -1079,7 +1079,15 @@ function updateYamlFlowDepth(lineText, initialDepth) {
             continue;
         }
         if (ch === '"' || ch === "'") {
-            quote = ch;
+            const prev = i === 0 ? "" : lineText[i - 1];
+            if (i === 0 ||
+                isInlineWhitespace(prev) ||
+                prev === "[" ||
+                prev === "{" ||
+                prev === "," ||
+                prev === ":") {
+                quote = ch;
+            }
         }
         else if (ch === "#" && (i === 0 || isInlineWhitespace(lineText[i - 1]))) {
             break;
@@ -2190,7 +2198,7 @@ function getBlockquoteLineContentScope(context, structure, lineIndex) {
         return null;
     const from = line.start + lineInfo.prefixLength;
     const to = getLineContentEnd(line);
-    if (from >= to)
+    if (from >= to || isBlankLine(line.text.slice(lineInfo.prefixLength)))
         return null;
     return { from, to };
 }
@@ -3415,11 +3423,12 @@ function getDocumentObsidianComments(context) {
     }
     return context.obsidianComments;
 }
-function isLineObsidianCommentDelimiter(context, lineIndex) {
+function isLineObsidianCommentDelimiter(context, lineIndex, prefixLength = 0) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
         return false;
     const line = context.lines[lineIndex];
-    if (!/^\s*%%\s*\r?$/u.test(line.text))
+    const content = prefixLength > 0 ? line.text.slice(prefixLength) : line.text;
+    if (!/^\s*%%\s*\r?$/u.test(content))
         return false;
     const comments = getDocumentObsidianComments(context);
     for (const comment of comments) {
@@ -4018,7 +4027,8 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             if (current.from !== current.to) {
                 const lineContentScope = getBlockquoteLineContentScope(context, blockquoteStructure, lineIndex);
                 const quotePairScope = getBlockquoteParagraphScope(context, blockquoteStructure, lineIndex, (idx) => (rules.table && tableStructure?.lineToRow[idx] !== null) ||
-                    (rules.pairs && isLineObsidianCommentDelimiter(context, idx)));
+                    (rules.pairs &&
+                        isLineObsidianCommentDelimiter(context, idx, blockquoteStructure.lineInfos[idx]?.prefixLength ?? 0)));
                 if (rules.pairs && quotePairScope && rangeContains(quotePairScope, current)) {
                     candidates.push(...addSurroundingPairRanges(text, current, true, quotePairScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
                 }

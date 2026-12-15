@@ -5,7 +5,7 @@ import type {
   DocumentContext,
   TextRange
 } from "./types";
-import { clamp, getLineContentEnd, lineNumberAt, rangeContains, sortRangesInnermostFirst } from "./utils";
+import { clamp, getLineContentEnd, isBlankLine, lineNumberAt, rangeContains, sortRangesInnermostFirst } from "./utils";
 import { isLineInsideFence } from "./code";
 import { isLineInsideFrontmatter } from "./document";
 
@@ -104,7 +104,7 @@ export function getBlockquoteLineContentScope(
   if (!lineInfo || !line) return null;
   const from = line.start + lineInfo.prefixLength;
   const to = getLineContentEnd(line);
-  if (from >= to) return null;
+  if (from >= to || isBlankLine(line.text.slice(lineInfo.prefixLength))) return null;
   return { from, to };
 }
 
