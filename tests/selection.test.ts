@@ -3945,4 +3945,40 @@ test("expands sentences cleanly across English, CJK, quotes, abbreviations, vers
   const startMs = performance.now();
   expandSelection(longQuoted, { anchor: 10, head: 15 }, sentenceRules);
   assert.ok(performance.now() - startMs < 250, "expected O(N) sentence splitting on 15KB quoted paragraph");
+
+  // CJK single quotes `‘…’` surrounded by Hanzi must still pair (both default rules and sentence: true)
+  const cjkSingleQuoteBaseline = "他读了‘红楼 梦’这本书。";
+  const cjkSqBaselineSteps = expandWith(cjkSingleQuoteBaseline, cjkSingleQuoteBaseline.indexOf("红楼"), allRules);
+  assert.ok(cjkSqBaselineSteps.includes("红楼 梦"));
+  assert.ok(cjkSqBaselineSteps.includes("‘红楼 梦’"));
+
+  const cjkSingleQuoteSent = "她说‘你好！再见’然后走了。下一句。";
+  const cjkSqSentSteps = expandWith(cjkSingleQuoteSent, cjkSingleQuoteSent.indexOf("你好"), sentenceRules);
+  assert.ok(cjkSqSentSteps.includes("你好！"));
+  assert.ok(cjkSqSentSteps.includes("你好！再见"));
+  assert.ok(cjkSqSentSteps.includes("‘你好！再见’"));
+  assert.ok(cjkSqSentSteps.includes("她说‘你好！再见’然后走了。"));
+
+  // Mid-line multi-line blockquote sentence must not swallow preceding sentence on line 0
+  const midLineQuoteSent = "> First sentence. Second sentence starts\n> and finishes here. Third sentence.";
+  const midLineSteps = expandWith(midLineQuoteSent, midLineQuoteSent.indexOf("starts"), sentenceRules);
+  assert.ok(!midLineSteps.includes("> First sentence. Second sentence starts\n> and finishes here."));
+
+  // Extra leading spaces after `>` are trimmed on single-line blockquote sentences
+  const spacedQuoteSent = "> First sentence.\n>    Second sentence.";
+  assert.deepEqual(expandWith(spacedQuoteSent, spacedQuoteSent.indexOf("Second"), sentenceRules), [
+    "Second",
+    "Second sentence.",
+    "   Second sentence.",
+    ">    Second sentence.",
+    spacedQuoteSent
+  ]);
+
+  // Trailing possessive apostrophes (`students'`, `teachers'`) do not open fake single-quoted spans
+  const possessiveDoc = "The students' work is done. Next sentence. The teachers' work too.";
+  assert.ok(expandWith(possessiveDoc, possessiveDoc.indexOf("work"), sentenceRules).includes("The students' work is done."));
+
+  // Inline code wrapped in bold at sentence end splits cleanly
+  const boldCodeSent = "Run **`code.`** Next.";
+  assert.ok(expandWith(boldCodeSent, boldCodeSent.indexOf("Run"), sentenceRules).includes("Run **`code.`**"));
 });

@@ -3292,8 +3292,8 @@ function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeM
         if (character === "’" &&
             index > scope.from &&
             index + 1 < scope.to &&
-            /[\p{L}\p{N}]/u.test(getCodePointBefore(text, index)) &&
-            /[\p{L}]/u.test(getCodePointAt(text, index + 1))) {
+            /[\p{Script=Latin}\p{N}]/u.test(getCodePointBefore(text, index)) &&
+            /[\p{Script=Latin}]/u.test(getCodePointAt(text, index + 1))) {
             continue;
         }
         const opening = ASYMMETRIC_CLOSING_TO_OPENING[character];
@@ -3927,8 +3927,9 @@ const INLINE_MARKERS = ["***", "___", "**", "__", "~~", "==", "*", "_", "~"];
 const INLINE_MARKER_CHARS = new Set(["*", "_", "~", "=", "`"]);
 const TERMINAL_PUNCTUATION_END = /(?:[.!?。！？；…]["'”’)\]）】}》」』*~_`]*)$/u;
 const TERMINAL_CHAR = /[.!?。！？…]/u;
-const WORD_CHAR_BEFORE_APOS = /[\p{L}\p{N}]/u;
-const LETTER_AFTER_APOS = /[\p{L}]/u;
+const LATIN_OR_DIGIT_BEFORE_APOS = /[\p{Script=Latin}\p{N}]/u;
+const LATIN_AFTER_APOS = /[\p{Script=Latin}]/u;
+const WORD_CHAR_BEFORE_OPEN_QUOTE = /[\p{L}\p{N}]/u;
 const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 // Stop URLs before whitespace, angle/paren delimiters, and CJK / fullwidth characters & punctuation
 const URL_PATTERN = /https?:\/\/[^\s<>()\u3000-\u303f\uff00-\uffef\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+/gu;
@@ -3954,7 +3955,7 @@ const MAX_SENTENCE_SCOPE_LENGTH = 16384;
 function isIntrawordApostrophe(text, idx) {
     if (idx <= 0 || idx + 1 >= text.length)
         return false;
-    return WORD_CHAR_BEFORE_APOS.test(text[idx - 1]) && LETTER_AFTER_APOS.test(text[idx + 1]);
+    return LATIN_OR_DIGIT_BEFORE_APOS.test(text[idx - 1]) && LATIN_AFTER_APOS.test(text[idx + 1]);
 }
 function collectProtectedSpans(context, scope, scopeText) {
     const spans = [];
@@ -4058,9 +4059,14 @@ function findInlineCodeEndingSplit(scopeText, inlineCodeSpans, splitPos) {
             while (nextPos < scopeText.length && CLOSING_TRAILERS.has(scopeText[nextPos])) {
                 nextPos += 1;
             }
-            if (nextPos < scopeText.length &&
-                !isWhitespace(scopeText[nextPos]) &&
-                !CJK_CHAR.test(scopeText[nextPos])) {
+            let lookahead = nextPos;
+            while (lookahead < scopeText.length &&
+                (INLINE_MARKER_CHARS.has(scopeText[lookahead]) || CLOSING_TRAILERS.has(scopeText[lookahead]))) {
+                lookahead += 1;
+            }
+            if (lookahead < scopeText.length &&
+                !isWhitespace(scopeText[lookahead]) &&
+                !CJK_CHAR.test(scopeText[lookahead])) {
                 return null;
             }
             while (nextPos < scopeText.length && isInlineWhitespace(scopeText[nextPos])) {
@@ -4241,7 +4247,11 @@ function splitScopeIntoSentences(scopeText, protectedSpans, inlineCodeSpans) {
             }
             else if (ch === "'") {
                 if (!isIntrawordApostrophe(scopeText, scanPos)) {
-                    inSingleQuote = !inSingleQuote;
+                    if (inSingleQuote ||
+                        scanPos === 0 ||
+                        !WORD_CHAR_BEFORE_OPEN_QUOTE.test(scopeText[scanPos - 1])) {
+                        inSingleQuote = !inSingleQuote;
+                    }
                 }
             }
             else if (PAIR_OPEN_TO_CLOSE[ch]) {
@@ -4398,7 +4408,9 @@ function findEnclosingQuotedScopes(scopeText, relRange, protectedSpans) {
             if (isIntrawordApostrophe(scopeText, i))
                 continue;
             if (singleQuoteOpenEnd === -1) {
-                singleQuoteOpenEnd = i + 1;
+                if (i === 0 || !WORD_CHAR_BEFORE_OPEN_QUOTE.test(scopeText[i - 1])) {
+                    singleQuoteOpenEnd = i + 1;
+                }
             }
             else {
                 const inner = { from: singleQuoteOpenEnd, to: i };
@@ -4823,13 +4835,18 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                         for (const rawSentence of rawQuoteSentences) {
                             const sStartLine = lineNumberAt(text, rawSentence.from, context.lines);
                             const sEndLine = lineNumberAt(text, Math.max(rawSentence.from, rawSentence.to - 1), context.lines);
+                            const sInfo = blockquoteStructure.lineInfos[sStartLine];
+                            const contentStart = sInfo
+                                ? context.lines[sStartLine].start + sInfo.prefixLength
+                                : rawSentence.from;
+                            let trimmedContentStart = contentStart;
+                            while (trimmedContentStart < rawSentence.to &&
+                                isInlineWhitespace(text[trimmedContentStart])) {
+                                trimmedContentStart += 1;
+                            }
                             if (sStartLine === sEndLine) {
-                                const sInfo = blockquoteStructure.lineInfos[sStartLine];
-                                const contentStart = sInfo
-                                    ? context.lines[sStartLine].start + sInfo.prefixLength
-                                    : rawSentence.from;
                                 const adjusted = {
-                                    from: Math.max(rawSentence.from, contentStart),
+                                    from: Math.max(rawSentence.from, trimmedContentStart),
                                     to: rawSentence.to
                                 };
                                 if (adjusted.from < adjusted.to && rangeContains(adjusted, current)) {
@@ -4837,8 +4854,11 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                                 }
                             }
                             else {
+                                const startsAtLineBeginning = rawSentence.from <= trimmedContentStart;
                                 const adjusted = {
-                                    from: context.lines[sStartLine].start,
+                                    from: startsAtLineBeginning
+                                        ? context.lines[sStartLine].start
+                                        : rawSentence.from,
                                     to: rawSentence.to
                                 };
                                 if (adjusted.from < adjusted.to && rangeContains(adjusted, current)) {

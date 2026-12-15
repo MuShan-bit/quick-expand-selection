@@ -56,8 +56,9 @@ const INLINE_MARKER_CHARS = new Set(["*", "_", "~", "=", "`"]);
 
 const TERMINAL_PUNCTUATION_END = /(?:[.!?。！？；…]["'”’)\]）】}》」』*~_`]*)$/u;
 const TERMINAL_CHAR = /[.!?。！？…]/u;
-const WORD_CHAR_BEFORE_APOS = /[\p{L}\p{N}]/u;
-const LETTER_AFTER_APOS = /[\p{L}]/u;
+const LATIN_OR_DIGIT_BEFORE_APOS = /[\p{Script=Latin}\p{N}]/u;
+const LATIN_AFTER_APOS = /[\p{Script=Latin}]/u;
+const WORD_CHAR_BEFORE_OPEN_QUOTE = /[\p{L}\p{N}]/u;
 const CJK_CHAR = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
 
 // Stop URLs before whitespace, angle/paren delimiters, and CJK / fullwidth characters & punctuation
@@ -99,7 +100,7 @@ interface RelativeInlineCodeSpan {
 
 function isIntrawordApostrophe(text: string, idx: number): boolean {
   if (idx <= 0 || idx + 1 >= text.length) return false;
-  return WORD_CHAR_BEFORE_APOS.test(text[idx - 1]) && LETTER_AFTER_APOS.test(text[idx + 1]);
+  return LATIN_OR_DIGIT_BEFORE_APOS.test(text[idx - 1]) && LATIN_AFTER_APOS.test(text[idx + 1]);
 }
 
 function collectProtectedSpans(
@@ -210,10 +211,17 @@ function findInlineCodeEndingSplit(
       while (nextPos < scopeText.length && CLOSING_TRAILERS.has(scopeText[nextPos])) {
         nextPos += 1;
       }
+      let lookahead = nextPos;
+      while (
+        lookahead < scopeText.length &&
+        (INLINE_MARKER_CHARS.has(scopeText[lookahead]) || CLOSING_TRAILERS.has(scopeText[lookahead]))
+      ) {
+        lookahead += 1;
+      }
       if (
-        nextPos < scopeText.length &&
-        !isWhitespace(scopeText[nextPos]) &&
-        !CJK_CHAR.test(scopeText[nextPos])
+        lookahead < scopeText.length &&
+        !isWhitespace(scopeText[lookahead]) &&
+        !CJK_CHAR.test(scopeText[lookahead])
       ) {
         return null;
       }
@@ -415,7 +423,13 @@ function splitScopeIntoSentences(
         inDoubleQuote = !inDoubleQuote;
       } else if (ch === "'") {
         if (!isIntrawordApostrophe(scopeText, scanPos)) {
-          inSingleQuote = !inSingleQuote;
+          if (
+            inSingleQuote ||
+            scanPos === 0 ||
+            !WORD_CHAR_BEFORE_OPEN_QUOTE.test(scopeText[scanPos - 1])
+          ) {
+            inSingleQuote = !inSingleQuote;
+          }
         }
       } else if (PAIR_OPEN_TO_CLOSE[ch]) {
         balanceStack.push(PAIR_OPEN_TO_CLOSE[ch]);
@@ -583,7 +597,9 @@ function findEnclosingQuotedScopes(
     if (ch === "'") {
       if (isIntrawordApostrophe(scopeText, i)) continue;
       if (singleQuoteOpenEnd === -1) {
-        singleQuoteOpenEnd = i + 1;
+        if (i === 0 || !WORD_CHAR_BEFORE_OPEN_QUOTE.test(scopeText[i - 1])) {
+          singleQuoteOpenEnd = i + 1;
+        }
       } else {
         const inner = { from: singleQuoteOpenEnd, to: i };
         if (inner.from < inner.to && rangeContains(inner, relRange)) {

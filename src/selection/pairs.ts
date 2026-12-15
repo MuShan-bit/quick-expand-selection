@@ -781,8 +781,8 @@ function addAsymmetricPairRanges(
       character === "’" &&
       index > scope.from &&
       index + 1 < scope.to &&
-      /[\p{L}\p{N}]/u.test(getCodePointBefore(text, index)) &&
-      /[\p{L}]/u.test(getCodePointAt(text, index + 1))
+      /[\p{Script=Latin}\p{N}]/u.test(getCodePointBefore(text, index)) &&
+      /[\p{Script=Latin}]/u.test(getCodePointAt(text, index + 1))
     ) {
       continue;
     }

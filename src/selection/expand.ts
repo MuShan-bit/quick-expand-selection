@@ -12,6 +12,7 @@ import {
   expandDocument,
   getCodeLineRange,
   isBlankLine,
+  isInlineWhitespace,
   lineNumberAt,
   normalizeRange,
   rangeContains,
@@ -499,21 +500,31 @@ export function expandSelection(
                 Math.max(rawSentence.from, rawSentence.to - 1),
                 context.lines
               );
+              const sInfo = blockquoteStructure.lineInfos[sStartLine];
+              const contentStart = sInfo
+                ? context.lines[sStartLine].start + sInfo.prefixLength
+                : rawSentence.from;
+              let trimmedContentStart = contentStart;
+              while (
+                trimmedContentStart < rawSentence.to &&
+                isInlineWhitespace(text[trimmedContentStart])
+              ) {
+                trimmedContentStart += 1;
+              }
               if (sStartLine === sEndLine) {
-                const sInfo = blockquoteStructure.lineInfos[sStartLine];
-                const contentStart = sInfo
-                  ? context.lines[sStartLine].start + sInfo.prefixLength
-                  : rawSentence.from;
                 const adjusted: TextRange = {
-                  from: Math.max(rawSentence.from, contentStart),
+                  from: Math.max(rawSentence.from, trimmedContentStart),
                   to: rawSentence.to
                 };
                 if (adjusted.from < adjusted.to && rangeContains(adjusted, current)) {
                   singleLineQuoteSentences.push(adjusted);
                 }
               } else {
+                const startsAtLineBeginning = rawSentence.from <= trimmedContentStart;
                 const adjusted: TextRange = {
-                  from: context.lines[sStartLine].start,
+                  from: startsAtLineBeginning
+                    ? context.lines[sStartLine].start
+                    : rawSentence.from,
                   to: rawSentence.to
                 };
                 if (adjusted.from < adjusted.to && rangeContains(adjusted, current)) {
