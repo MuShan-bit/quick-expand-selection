@@ -299,7 +299,7 @@ function collectInlineCodeSpans(
   let currentQuoteDepth = 0;
   const listStack: ListRunFrame[] = [];
   let activeHtmlBlock: { type: HtmlBlockType; quoteDepth: number } | null = null;
-  let activeTableQuoteDepth: number | null = null;
+  let activeTable: { quoteDepth: number; baseIndent: number } | null = null;
   let activeIndentedCode: { quoteDepth: number; minIndent: number } | null = null;
 
   const flushRunOnly = (): void => {
@@ -314,6 +314,16 @@ function collectInlineCodeSpans(
     listStack.length = 0;
   };
 
+  const trimListStackToQuoteAndIndent = (quoteDepth: number, lineIndent: number): void => {
+    while (
+      listStack.length > 0 &&
+      (listStack[listStack.length - 1].quoteDepth > quoteDepth ||
+        listStack[listStack.length - 1].contentIndent > lineIndent)
+    ) {
+      listStack.pop();
+    }
+  };
+
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
     const lineText = line.text.endsWith("\r") ? line.text.slice(0, -1) : line.text;
@@ -323,15 +333,18 @@ function collectInlineCodeSpans(
         flushRunAndLists();
         activeHtmlBlock = null;
       } else {
-        // Preserve listStack across blank lines so loose lists and multi-paragraph list items
-        // retain their list contentIndent and are not misclassified as 4-space indented code.
+        // A raw blank line exits all blockquotes (pop quoteDepth > 0 frames) while preserving
+        // top-level list frames so loose/nested lists are not misclassified as 4-space indented code.
         flushRunOnly();
+        while (listStack.length > 0 && listStack[listStack.length - 1].quoteDepth > 0) {
+          listStack.pop();
+        }
         if (activeHtmlBlock && (activeHtmlBlock.type === 6 || activeHtmlBlock.quoteDepth > 0)) {
           activeHtmlBlock = null;
         }
       }
       currentQuoteDepth = 0;
-      activeTableQuoteDepth = null;
+      activeTable = null;
       activeIndentedCode = null;
       continue;
     }
@@ -392,20 +405,26 @@ function collectInlineCodeSpans(
       activeIndentedCode = null;
     }
 
-    if (activeTableQuoteDepth !== null) {
+    if (activeTable !== null) {
+      const tableLineIndent = getLeadingIndentWidth(innerText);
+      const tableRelText =
+        activeTable.baseIndent > 0 && tableLineIndent >= activeTable.baseIndent
+          ? stripLeadingIndentColumns(innerText, activeTable.baseIndent)
+          : innerText;
       const tableBroken =
-        quoteDepth !== activeTableQuoteDepth ||
+        quoteDepth !== activeTable.quoteDepth ||
+        tableLineIndent < activeTable.baseIndent ||
         isBlankLine(innerText) ||
-        THEMATIC_OR_SETEXT_LINE.test(innerText) ||
-        ATX_HEADING_LINE.test(innerText) ||
-        detectHtmlBlockStart(innerText) !== null ||
-        parseListItemMarkerAtIndent(innerText) !== null ||
-        !hasUnescapedPipe(innerText);
+        THEMATIC_OR_SETEXT_LINE.test(tableRelText) ||
+        ATX_HEADING_LINE.test(tableRelText) ||
+        detectHtmlBlockStart(tableRelText) !== null ||
+        parseListItemMarkerAtIndent(tableRelText, activeTable.baseIndent) !== null ||
+        !hasUnescapedPipe(tableRelText);
       if (!tableBroken) {
         spans.push(...findInlineCodeSpansInTableRow(text, line.start, line.end));
         continue;
       }
-      activeTableQuoteDepth = null;
+      activeTable = null;
     }
 
     const quoteDropped = runStart !== null && quoteDepth < currentQuoteDepth;
@@ -416,12 +435,25 @@ function collectInlineCodeSpans(
       currentQuoteDepth = quoteDepth;
     }
 
-    // Pop any list frames from deeper blockquote levels when quote depth decreased
-    while (listStack.length > 0 && listStack[listStack.length - 1].quoteDepth > quoteDepth) {
-      listStack.pop();
+    // Pop any list frames from deeper blockquote levels when not continuing a deeper quote lazily
+    if (!quoteDropped) {
+      while (listStack.length > 0 && listStack[listStack.length - 1].quoteDepth > quoteDepth) {
+        listStack.pop();
+      }
     }
 
-    if (isBlankLine(innerText) || THEMATIC_OR_SETEXT_LINE.test(innerText)) {
+    if (isBlankLine(innerText)) {
+      // Blockquote blank line (e.g. `>`) flushes the current paragraph run while preserving
+      // list frames at or shallower than quoteDepth for loose/nested lists inside blockquotes.
+      flushRunOnly();
+      while (listStack.length > 0 && listStack[listStack.length - 1].quoteDepth > quoteDepth) {
+        listStack.pop();
+      }
+      currentQuoteDepth = quoteDepth;
+      continue;
+    }
+
+    if (THEMATIC_OR_SETEXT_LINE.test(innerText)) {
       flushRunAndLists();
       currentQuoteDepth = quoteDepth;
       continue;
@@ -436,13 +468,15 @@ function collectInlineCodeSpans(
 
     const lineIndent = getLeadingIndentWidth(innerText);
 
-    // When starting fresh after a blank line (runStart === null), pop list frames whose
-    // contentIndent exceeds lineIndent unless this line could be a sibling/ancestor list marker.
-    // Compute the enclosing list base indent for this line.
+    // Compute enclosing list base indent from frames at the current quoteDepth only
     let activeBaseIndent = 0;
     if (listStack.length > 0) {
       let fitFrames = listStack.length;
-      while (fitFrames > 0 && lineIndent < listStack[fitFrames - 1].contentIndent) {
+      while (
+        fitFrames > 0 &&
+        (listStack[fitFrames - 1].quoteDepth !== quoteDepth ||
+          lineIndent < listStack[fitFrames - 1].contentIndent)
+      ) {
         fitFrames -= 1;
       }
       activeBaseIndent = fitFrames > 0 ? listStack[fitFrames - 1].contentIndent : 0;
@@ -453,9 +487,7 @@ function collectInlineCodeSpans(
 
     // 4-space indented code block (relative to enclosing list contentIndent or 0; cannot interrupt an open paragraph)
     if (runStart === null && relIndent >= 4) {
-      while (listStack.length > 0 && lineIndent < listStack[listStack.length - 1].contentIndent) {
-        listStack.pop();
-      }
+      trimListStackToQuoteAndIndent(quoteDepth, lineIndent);
       activeIndentedCode = { quoteDepth, minIndent: activeBaseIndent + 4 };
       currentQuoteDepth = quoteDepth;
       continue;
@@ -464,7 +496,8 @@ function collectInlineCodeSpans(
     // HTML block (CommonMark Types 1-6: requires <=3 leading spaces relative to base)
     const htmlType = relIndent <= 3 ? detectHtmlBlockStart(relInnerText) : null;
     if (htmlType !== null) {
-      flushRunAndLists();
+      flushRunOnly();
+      trimListStackToQuoteAndIndent(quoteDepth, lineIndent);
       currentQuoteDepth = quoteDepth;
       if (!isHtmlBlockEndLine(htmlType, relInnerText)) {
         activeHtmlBlock = { type: htmlType, quoteDepth };
@@ -490,10 +523,11 @@ function collectInlineCodeSpans(
         nextRelIndent <= 3 &&
         getGfmTableDelimiterColumns(nextRelText) === headerColumns
       ) {
-        flushRunAndLists();
+        flushRunOnly();
+        trimListStackToQuoteAndIndent(quoteDepth, lineIndent);
         currentQuoteDepth = quoteDepth;
         spans.push(...findInlineCodeSpansInTableRow(text, line.start, line.end));
-        activeTableQuoteDepth = quoteDepth;
+        activeTable = { quoteDepth, baseIndent: activeBaseIndent };
         index += 1;
         continue;
       }

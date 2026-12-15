@@ -1426,6 +1426,60 @@ test("refines inline code span flush on quote depth drop, list continuations, HT
     selected(crlfQuoteDrop, expandSelection(crlfQuoteDrop, at(crlfQuoteDrop, "x"), allRules)),
     "$x$"
   );
+
+  // 11. Blockquote raw blank line vs blockquote blank line listStack symmetry
+  const rawBlankExitsQuoteList = "> - item 1\n\n>     const s = `unclosed\n> para $x$ and `b";
+  assert.equal(
+    selected(
+      rawBlankExitsQuoteList,
+      expandSelection(rawBlankExitsQuoteList, at(rawBlankExitsQuoteList, "x"), allRules)
+    ),
+    "$x$"
+  );
+
+  const quoteLooseTabChild = "> - parent\n>\n> \t- child `$x$`";
+  const qlt1 = expandSelection(quoteLooseTabChild, at(quoteLooseTabChild, "x"), allRules);
+  const qlt2 = expandSelection(quoteLooseTabChild, { anchor: qlt1.from, head: qlt1.to }, allRules);
+  assert.equal(selected(quoteLooseTabChild, qlt1), "$x$");
+  assert.equal(selected(quoteLooseTabChild, qlt2), "`$x$`");
+
+  const quoteLooseOrderedPara = "> 10. item\n>\n>     para `b`";
+  assert.equal(
+    selected(
+      quoteLooseOrderedPara,
+      expandSelection(quoteLooseOrderedPara, at(quoteLooseOrderedPara, "b"), allRules)
+    ),
+    "`b`"
+  );
+
+  // 12. Unquoted lazy continuation of a list item inside a blockquote preserves listStack for next sibling
+  const quoteLazyListSibling = "> 1. foo `a\nbar\n> 2. baz $x$ and `b";
+  assert.equal(
+    selected(
+      quoteLazyListSibling,
+      expandSelection(quoteLazyListSibling, at(quoteLazyListSibling, "x"), allRules)
+    ),
+    "$x$"
+  );
+
+  // 13. HTML blocks and GFM tables nested inside list items preserve enclosing listStack
+  const listWithNestedHtml = "- parent\n\t<!-- note -->\n\t- child `foo`";
+  assert.equal(
+    selected(
+      listWithNestedHtml,
+      expandSelection(listWithNestedHtml, at(listWithNestedHtml, "foo"), allRules)
+    ),
+    "`foo`"
+  );
+
+  const listWithNestedTable = "- parent\n\t| A | B |\n\t| --- | --- |\n\t| 1 | 2 |\n\n\t- child `foo`";
+  assert.equal(
+    selected(
+      listWithNestedTable,
+      expandSelection(listWithNestedTable, at(listWithNestedTable, "foo"), allRules)
+    ),
+    "`foo`"
+  );
 });
 
 test("selects full emoji grapheme clusters without splitting surrogate pairs or ZWJ sequences", () => {
