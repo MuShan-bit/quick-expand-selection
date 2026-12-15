@@ -11,13 +11,55 @@ import {
 
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
+const PANDOC_NON_LANGUAGE_CLASSES = new Set([
+  "numberlines",
+  "number-lines",
+  "line-numbers",
+  "linenumbers",
+  "fold",
+  "collapsed"
+]);
+
+function normalizeFenceLanguageToken(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^\.+/u, "")
+    .toLowerCase()
+    .replace(/^(?:language-|lang-)/u, "");
+}
 
 export function parseFenceLanguage(infoString: string): string {
   const trimmed = infoString.trim();
   if (!trimmed) return "";
+
+  if (trimmed.startsWith("{")) {
+    const closeBrace = trimmed.indexOf("}");
+    const inside = (closeBrace === -1 ? trimmed.slice(1) : trimmed.slice(1, closeBrace)).trim();
+    if (!inside) return "";
+    // Remove key=value attributes (including quoted values containing spaces) before tokenizing
+    const withoutAttrs = inside.replace(/[^\s,=]+=(?:"[^"]*"|'[^']*'|[^\s,]*)/gu, " ");
+    const tokens = withoutAttrs.split(/[\s,]+/u).filter(Boolean);
+    let bareCandidate = "";
+    for (const token of tokens) {
+      if (token.startsWith("#")) continue;
+      if (token.startsWith(".")) {
+        const normalized = normalizeFenceLanguageToken(token);
+        if (normalized && !PANDOC_NON_LANGUAGE_CLASSES.has(normalized)) {
+          return normalized;
+        }
+      } else if (!bareCandidate) {
+        const normalized = normalizeFenceLanguageToken(token);
+        if (normalized && !PANDOC_NON_LANGUAGE_CLASSES.has(normalized)) {
+          bareCandidate = normalized;
+        }
+      }
+    }
+    return bareCandidate;
+  }
+
   const match = trimmed.match(/^[^\s,{:]+/u);
   if (!match) return "";
-  return match[0].toLowerCase().replace(/^(?:language-|lang-)/u, "");
+  return normalizeFenceLanguageToken(match[0]);
 }
 
 export function parseFenceContexts(lines: LineInfo[], textLength: number): FenceContext[] {
@@ -198,6 +240,7 @@ const SLASH_LINE_COMMENT_LANGUAGES = new Set([
 
 const BLOCK_COMMENT_EXTRA_LANGUAGES = new Set([
   "css",
+  "nix",
   "sql",
   "mysql",
   "postgresql",
@@ -211,6 +254,27 @@ const BLOCK_COMMENT_EXTRA_LANGUAGES = new Set([
   "snowflake",
   "duckdb"
 ]);
+
+const NESTED_BLOCK_COMMENT_LANGUAGES = new Set([
+  "rs",
+  "rust",
+  "swift",
+  "kt",
+  "kotlin",
+  "kts"
+]);
+
+const HASKELL_BLOCK_COMMENT_LANGUAGES = new Set([
+  "hs",
+  "haskell",
+  "elm",
+  "purs",
+  "purescript",
+  "agda",
+  "idris"
+]);
+
+const LUA_BLOCK_COMMENT_LANGUAGES = new Set(["lua", "luau"]);
 
 const HASH_COMMENT_LANGUAGES = new Set([
   "py",
@@ -265,6 +329,8 @@ const HASH_COMMENT_LANGUAGES = new Set([
   "tf",
   "terraform",
   "nix",
+  "mysql",
+  "mariadb",
   "php",
   "jl",
   "julia",
@@ -352,6 +418,9 @@ interface CodeLanguageSyntax {
   leadingSlashLineComment: boolean;
   cssPreprocessorSlashComment: boolean;
   blockComment: boolean;
+  nestedBlockComment: boolean;
+  haskellBlockComment: boolean;
+  luaBlockComment: boolean;
   hashCommentMode: HashCommentMode;
   dashLineComment: boolean;
   multilineBacktick: boolean;
@@ -376,6 +445,9 @@ function getCodeLanguageSyntax(language: string): CodeLanguageSyntax {
     leadingSlashLineComment: isEmpty,
     cssPreprocessorSlashComment: CSS_PREPROCESSOR_LANGUAGES.has(normalized),
     blockComment: isEmpty || slashLineComment || BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized),
+    nestedBlockComment: NESTED_BLOCK_COMMENT_LANGUAGES.has(normalized),
+    haskellBlockComment: HASKELL_BLOCK_COMMENT_LANGUAGES.has(normalized),
+    luaBlockComment: LUA_BLOCK_COMMENT_LANGUAGES.has(normalized),
     hashCommentMode: getHashCommentMode(normalized, isEmpty),
     dashLineComment: DASH_COMMENT_LANGUAGES.has(normalized),
     multilineBacktick: MULTILINE_BACKTICK_LANGUAGES.has(normalized),
@@ -404,7 +476,20 @@ function isSlashLineComment(
   if (index === scopeFrom) return true;
   const previous = text[index - 1];
   if (syntax.cssPreprocessorSlashComment) {
-    return isWhitespace(previous) || previous === ";" || previous === "{" || previous === "}";
+    if (previous === ";" || previous === "{" || previous === "}") return true;
+    if (!isWhitespace(previous)) return false;
+    // In SCSS/Less/Sass/Stylus, `url( //cdn/a.png )` has inline whitespace between `(` and `//`
+    // and is a protocol-relative URL, not a line comment.
+    if (isInlineWhitespace(previous)) {
+      for (let cursor = index - 1; cursor >= scopeFrom; cursor -= 1) {
+        const ch = text[cursor];
+        if (ch === "\n") return true;
+        if (!isInlineWhitespace(ch)) {
+          return ch !== "(";
+        }
+      }
+    }
+    return true;
   }
   return previous !== ":" && previous !== "[";
 }
@@ -471,6 +556,36 @@ function findClosingBacktick(
   return -1;
 }
 
+function findNestedBlockCommentEnd(
+  text: string,
+  openIndex: number,
+  scopeTo: number,
+  openFirst: string,
+  openSecond: string,
+  closeFirst: string,
+  closeSecond: string
+): { closedEnd: number; fallbackCloseMap?: Map<number, number> } {
+  const openStack: number[] = [openIndex];
+  const fallbackCloseMap = new Map<number, number>();
+  for (let cursor = openIndex + 2; cursor + 1 < scopeTo; cursor += 1) {
+    const ch = text[cursor];
+    const next = text[cursor + 1];
+    if (ch === openFirst && next === openSecond) {
+      openStack.push(cursor);
+      cursor += 1;
+    } else if (ch === closeFirst && next === closeSecond) {
+      const matchedOpen = openStack.pop()!;
+      const closeEnd = cursor + 2;
+      if (openStack.length === 0) {
+        return { closedEnd: closeEnd };
+      }
+      fallbackCloseMap.set(matchedOpen, closeEnd);
+      cursor += 1;
+    }
+  }
+  return { closedEnd: -1, fallbackCloseMap };
+}
+
 export function addCodePairRanges(
   text: string,
   range: TextRange,
@@ -484,6 +599,10 @@ export function addCodePairRanges(
   let activeQuote: "\"" | "'" | null = null;
   let quoteStart = -1;
   let hasBlockCommentClose = true;
+  let nestedBlockCloseFallback: Map<number, number> | null = null;
+  let hasHaskellCommentClose = true;
+  let haskellCloseFallback: Map<number, number> | null = null;
+  const failedLuaBlockLevels = new Set<number>();
   let hasMultilineBacktickClose = true;
 
   for (let index = scope.from; index < scope.to; index += 1) {
@@ -517,17 +636,57 @@ export function addCodePairRanges(
 
     if (
       syntax.blockComment &&
-      hasBlockCommentClose &&
       character === "/" &&
       index + 1 < scope.to &&
       text[index + 1] === "*"
     ) {
-      const closeComment = text.indexOf("*/", index + 2);
-      if (closeComment !== -1 && closeComment + 2 <= scope.to) {
-        index = closeComment + 1;
-        continue;
+      if (syntax.nestedBlockComment) {
+        if (nestedBlockCloseFallback !== null) {
+          const cachedEnd = nestedBlockCloseFallback.get(index);
+          if (cachedEnd !== undefined) {
+            index = cachedEnd - 1;
+            continue;
+          }
+        } else if (hasBlockCommentClose) {
+          const result = findNestedBlockCommentEnd(text, index, scope.to, "/", "*", "*", "/");
+          if (result.closedEnd !== -1) {
+            index = result.closedEnd - 1;
+            continue;
+          }
+          hasBlockCommentClose = false;
+          nestedBlockCloseFallback = result.fallbackCloseMap ?? new Map();
+        }
+      } else if (hasBlockCommentClose) {
+        const closeComment = text.indexOf("*/", index + 2);
+        if (closeComment !== -1 && closeComment + 2 <= scope.to) {
+          index = closeComment + 1;
+          continue;
+        }
+        hasBlockCommentClose = false;
       }
-      hasBlockCommentClose = false;
+    }
+
+    if (
+      syntax.haskellBlockComment &&
+      character === "{" &&
+      index + 1 < scope.to &&
+      text[index + 1] === "-"
+    ) {
+      if (haskellCloseFallback !== null) {
+        const cachedEnd = haskellCloseFallback.get(index);
+        if (cachedEnd !== undefined) {
+          index = cachedEnd - 1;
+          continue;
+        }
+      } else if (hasHaskellCommentClose) {
+        const result = findNestedBlockCommentEnd(text, index, scope.to, "{", "-", "-", "}");
+        if (result.closedEnd !== -1) {
+          index = result.closedEnd - 1;
+          continue;
+        }
+        hasHaskellCommentClose = false;
+        haskellCloseFallback = result.fallbackCloseMap ?? new Map();
+      }
     }
 
     if (character === "#" && isHashLineComment(text, index, scope.from, scope.to, syntax)) {
@@ -536,6 +695,23 @@ export function addCodePairRanges(
     }
 
     if (syntax.dashLineComment && character === "-" && index + 1 < scope.to && text[index + 1] === "-") {
+      if (syntax.luaBlockComment && index + 2 < scope.to && text[index + 2] === "[") {
+        let eqCount = 0;
+        while (index + 3 + eqCount < scope.to && text[index + 3 + eqCount] === "=") {
+          eqCount += 1;
+        }
+        if (index + 3 + eqCount < scope.to && text[index + 3 + eqCount] === "[") {
+          if (!failedLuaBlockLevels.has(eqCount)) {
+            const closeDelim = `]${"=".repeat(eqCount)}]`;
+            const closePos = text.indexOf(closeDelim, index + 4 + eqCount);
+            if (closePos !== -1 && closePos + closeDelim.length <= scope.to) {
+              index = closePos + closeDelim.length - 1;
+              continue;
+            }
+            failedLuaBlockLevels.add(eqCount);
+          }
+        }
+      }
       index = skipToLineEnd(text, index + 2, scope.to);
       continue;
     }

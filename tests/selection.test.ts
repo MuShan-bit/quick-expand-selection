@@ -674,9 +674,106 @@ test("applies language-aware hash comment rules for Bash, PHP, and YAML", () => 
   assert.equal(selected(yamlValidComment, yamlListOuter), "[\n  one, # ]\n  two\n]");
 });
 
-test("handles repeated unclosed block comments without breaking subsequent pairs", () => {
-  const manyUnclosed = "```ts\n" + "/* ".repeat(3000) + "\nconst value = fn(arg);\n```";
-  assert.equal(selected(manyUnclosed, expandSelection(manyUnclosed, at(manyUnclosed, "arg"), allRules)), "(arg)");
+test("handles repeated unclosed block comments in linear time without O(N^2) degradation or breaking subsequent pairs", () => {
+  // Guards against O(N^2) rescanning when many unclosed block-comment openers precede valid pairs.
+  const startMs = performance.now();
+  const manyUnclosedTs = "```ts\n" + "/* ".repeat(5000) + "\nconst value = fn(arg);\n```";
+  assert.equal(selected(manyUnclosedTs, expandSelection(manyUnclosedTs, at(manyUnclosedTs, "arg"), allRules)), "(arg)");
+
+  const manyUnclosedRust = "```rust\n" + "/* ".repeat(5000) + "/* inner ( */ fn run(arg) {}\n```";
+  assert.equal(
+    selected(manyUnclosedRust, expandSelection(manyUnclosedRust, at(manyUnclosedRust, "arg"), allRules)),
+    "(arg)"
+  );
+
+  const manyUnclosedHaskell = "```haskell\n" + "{- ".repeat(5000) + "{- inner ( -} f (arg)\n```";
+  assert.equal(
+    selected(manyUnclosedHaskell, expandSelection(manyUnclosedHaskell, at(manyUnclosedHaskell, "arg"), allRules)),
+    "(arg)"
+  );
+
+  const manyUnclosedLua = "```lua\n" + "--[[ ".repeat(3000) + "\nlocal x = fn(arg)\n```";
+  assert.equal(selected(manyUnclosedLua, expandSelection(manyUnclosedLua, at(manyUnclosedLua, "arg"), allRules)), "(arg)");
+
+  // All four 3k-5k unclosed-comment scans combined should stay well under 250ms (O(N), not O(N^2))
+  assert.ok(performance.now() - startMs < 250);
+});
+
+test("handles CSS preprocessor url( //...) spacing, Pandoc fence attributes, and MySQL/Haskell/Lua/Nix/Rust/Swift comments", () => {
+  // 1. CSS preprocessors: `url( //...)` with spaces or tabs after `(` is not a `//` line comment
+  for (const lang of ["scss", "less", "sass", "stylus"]) {
+    const scssUrl = `\`\`\`${lang}\n.x { background: url( //cdn/a.png ); color: rgb(arg); }\n\`\`\``;
+    assert.equal(selected(scssUrl, expandSelection(scssUrl, at(scssUrl, "arg"), allRules)), "(arg)");
+
+    const scssUrlTabs = `\`\`\`${lang}\n.x { background: url(\t //cdn/a.png ); color: rgb(arg); }\n\`\`\``;
+    assert.equal(selected(scssUrlTabs, expandSelection(scssUrlTabs, at(scssUrlTabs, "arg"), allRules)), "(arg)");
+
+    // Line-break after `(` followed by `//` IS still a line comment
+    const scssMultilineComment = `\`\`\`${lang}\n$v: fn(\n  // unmatched )\n  arg\n);\n\`\`\``;
+    const argLine = expandSelection(scssMultilineComment, at(scssMultilineComment, "arg"), allRules);
+    const callInner = expandSelection(
+      scssMultilineComment,
+      { anchor: argLine.from, head: argLine.to },
+      allRules
+    );
+    const callOuter = expandSelection(
+      scssMultilineComment,
+      { anchor: callInner.from, head: callInner.to },
+      allRules
+    );
+    assert.equal(selected(scssMultilineComment, callOuter), "(\n  // unmatched )\n  arg\n)");
+  }
+
+  // 2. Pandoc fence info attributes: `{.python}`, `{ts}`, `{#id .rust .numberLines}`, `{r, echo=FALSE}`, quoted attrs
+  const pandocPython = "```{.python}\nx = 1 # unmatched (\ny = fn(arg)\n```";
+  assert.equal(selected(pandocPython, expandSelection(pandocPython, at(pandocPython, "arg"), allRules)), "(arg)");
+
+  const pandocShortTs = "```{ts}\nconst a = 1; // unmatched (\nconst b = fn(arg);\n```";
+  assert.equal(selected(pandocShortTs, expandSelection(pandocShortTs, at(pandocShortTs, "arg"), allRules)), "(arg)");
+
+  const pandocAttrsRust = '```{#fig1 .numberLines .rust title="my python example"}\n/* outer /* inner ) */ still ) */\nlet x = fn(arg);\n```';
+  assert.equal(
+    selected(pandocAttrsRust, expandSelection(pandocAttrsRust, at(pandocAttrsRust, "arg"), allRules)),
+    "(arg)"
+  );
+
+  const pandocR = "```{r, echo=FALSE}\nx <- 1 # unmatched (\ny <- fn(arg)\n```";
+  assert.equal(selected(pandocR, expandSelection(pandocR, at(pandocR, "arg"), allRules)), "(arg)");
+
+  const pandocOnlyDisplayClass = "```{.numberLines}\n// (\nfn(arg)\n```";
+  assert.equal(
+    selected(pandocOnlyDisplayClass, expandSelection(pandocOnlyDisplayClass, at(pandocOnlyDisplayClass, "arg"), allRules)),
+    "(arg)"
+  );
+
+  // 3. MySQL `#` line comments
+  const mysqlHash = "```mysql\nSELECT 1 # unmatched (\nFROM t WHERE id = fn(arg);\n```";
+  assert.equal(selected(mysqlHash, expandSelection(mysqlHash, at(mysqlHash, "arg"), allRules)), "(arg)");
+
+  // 4. Nix `/* ... */` block comments (in addition to `#` line comments)
+  const nixBlock = "```nix\nlet\n  /* unmatched (\n     and 'quote */\n  x = (arg);\nin x\n```";
+  assert.equal(selected(nixBlock, expandSelection(nixBlock, at(nixBlock, "arg"), allRules)), "(arg)");
+
+  // 5. Haskell nested `{- ... -}` block comments
+  const haskellNested = "```haskell\n{- outer {- inner ) -} still unmatched ( -}\nf = (arg)\n```";
+  assert.equal(
+    selected(haskellNested, expandSelection(haskellNested, at(haskellNested, "arg"), allRules)),
+    "(arg)"
+  );
+
+  // 6. Lua `--[[ ... ]]` and `--[=[ ... ]=]` block comments
+  const luaBlock = "```lua\n--[[\n  unmatched (\n  and 'quote\n]]\nlocal x = fn(arg)\n```";
+  assert.equal(selected(luaBlock, expandSelection(luaBlock, at(luaBlock, "arg"), allRules)), "(arg)");
+
+  const luaEqBlock = "```lua\n--[=[\n  contains ]] and unmatched (\n]=]\nlocal x = fn(arg)\n```";
+  assert.equal(selected(luaEqBlock, expandSelection(luaEqBlock, at(luaEqBlock, "arg"), allRules)), "(arg)");
+
+  // 7. Swift & Rust nested `/* ... */` block comments
+  const swiftNested = "```swift\n/* outer /* inner ) */ unmatched ( */\nlet x = fn(arg)\n```";
+  assert.equal(selected(swiftNested, expandSelection(swiftNested, at(swiftNested, "arg"), allRules)), "(arg)");
+
+  const rustNested = "```rs\n/* outer /* inner ( */ still ) */\nlet x = fn(arg);\n```";
+  assert.equal(selected(rustNested, expandSelection(rustNested, at(rustNested, "arg"), allRules)), "(arg)");
 });
 
 test("expands prose under headings through pair, line, paragraph, then section", () => {
