@@ -16,6 +16,8 @@ const allRules: SelectionRules = {
   whitespace: true,
   punctuation: true,
   pairs: true,
+  subword: false,
+  sentence: false,
   line: true,
   list: true,
   blockquote: true,
@@ -3600,4 +3602,383 @@ test("isolates blockquote pair scanning across callout, blank quote, nested quot
     }),
     ["open", "Before (open", "> Before (open", quotedComment]
   );
+});
+
+test("expands CamelCase, PascalCase, acronyms, digits, and snake_case subwords when rules.subword is enabled", () => {
+  const subwordRules: SelectionRules = { ...allRules, subword: true };
+
+  const expandWith = (doc: string, pos: number, rules: SelectionRules, limit = 10): string[] => {
+    const steps: string[] = [];
+    let state: SelectionState = { anchor: pos, head: pos };
+    for (let i = 0; i < limit; i += 1) {
+      const next = expandSelection(doc, state, rules);
+      if (next.from === state.anchor && next.to === state.head) break;
+      steps.push(selected(doc, next));
+      state = { anchor: next.from, head: next.to };
+    }
+    return steps;
+  };
+
+  // CamelCase in prose: subword -> full identifier -> boundaries -> line
+  const camelDoc = "Call getUserName now";
+  assert.deepEqual(expandWith(camelDoc, camelDoc.indexOf("User"), subwordRules), [
+    "User",
+    "getUserName",
+    " getUserName ",
+    camelDoc
+  ]);
+
+  // First subword of CamelCase must still expand to full identifier before adjacent space
+  assert.deepEqual(expandWith(camelDoc, camelDoc.indexOf("get"), subwordRules), [
+    "get",
+    "getUserName",
+    " getUserName ",
+    camelDoc
+  ]);
+
+  // Acronym boundary: XMLHttpRequest -> XML / Http / Request -> XMLHttpRequest
+  const acronymDoc = "Use XMLHttpRequest here";
+  assert.deepEqual(expandWith(acronymDoc, acronymDoc.indexOf("XML"), subwordRules).slice(0, 2), [
+    "XML",
+    "XMLHttpRequest"
+  ]);
+  assert.deepEqual(expandWith(acronymDoc, acronymDoc.indexOf("Http"), subwordRules).slice(0, 2), [
+    "Http",
+    "XMLHttpRequest"
+  ]);
+  assert.deepEqual(expandWith(acronymDoc, acronymDoc.indexOf("Request"), subwordRules).slice(0, 2), [
+    "Request",
+    "XMLHttpRequest"
+  ]);
+
+  // snake_case & SCREAMING_SNAKE_CASE & digits
+  const snakeDoc = "Plugin quick_expand_selection v1_2_3 foo2Bar MAX_RETRY_COUNT";
+  assert.deepEqual(expandWith(snakeDoc, snakeDoc.indexOf("expand"), subwordRules).slice(0, 2), [
+    "expand",
+    "quick_expand_selection"
+  ]);
+  assert.deepEqual(expandWith(snakeDoc, snakeDoc.indexOf("2Bar"), subwordRules).slice(0, 2), [
+    "2",
+    "foo2Bar"
+  ]);
+  assert.deepEqual(expandWith(snakeDoc, snakeDoc.indexOf("RETRY"), subwordRules).slice(0, 2), [
+    "RETRY",
+    "MAX_RETRY_COUNT"
+  ]);
+
+  // Fenced code block supports subword -> full identifier -> code pairs -> code line
+  const codeDoc = "```ts\nconst val = parseHTMLDocument(quick_expand_selection);\n```";
+  assert.deepEqual(expandWith(codeDoc, codeDoc.indexOf("HTML"), subwordRules), [
+    "HTML",
+    "parseHTMLDocument",
+    "const val = parseHTMLDocument(quick_expand_selection);",
+    codeDoc
+  ]);
+  assert.deepEqual(expandWith(codeDoc, codeDoc.indexOf("expand"), subwordRules), [
+    "expand",
+    "quick_expand_selection",
+    "(quick_expand_selection)",
+    "const val = parseHTMLDocument(quick_expand_selection);",
+    codeDoc
+  ]);
+
+  // Default rules (subword: false) keep selecting full identifier on first press
+  assert.equal(selected(camelDoc, expandSelection(camelDoc, { anchor: camelDoc.indexOf("User"), head: camelDoc.indexOf("User") }, allRules)), "getUserName");
+  assert.equal(selected(snakeDoc, expandSelection(snakeDoc, { anchor: snakeDoc.indexOf("expand"), head: snakeDoc.indexOf("expand") }, allRules)), "quick_expand_selection");
+});
+
+test("expands sentences cleanly across English, CJK, quotes, abbreviations, versions, and Markdown formatting when rules.sentence is enabled", () => {
+  const sentenceRules: SelectionRules = { ...allRules, sentence: true };
+
+  const expandWith = (doc: string, pos: number, rules: SelectionRules, limit = 12): string[] => {
+    const steps: string[] = [];
+    let state: SelectionState = { anchor: pos, head: pos };
+    for (let i = 0; i < limit; i += 1) {
+      const next = expandSelection(doc, state, rules);
+      if (next.from === state.anchor && next.to === state.head) break;
+      steps.push(selected(doc, next));
+      state = { anchor: next.from, head: next.to };
+    }
+    return steps;
+  };
+
+  // Multi-sentence English line (start word, end word, second sentence start)
+  const enDoc = "First sentence. Second sentence.";
+  assert.deepEqual(expandWith(enDoc, enDoc.indexOf("First"), sentenceRules), [
+    "First",
+    "First ",
+    "First sentence.",
+    enDoc
+  ]);
+  assert.deepEqual(expandWith(enDoc, enDoc.indexOf("sentence"), sentenceRules), [
+    "sentence",
+    " sentence.",
+    "First sentence.",
+    enDoc
+  ]);
+  assert.deepEqual(expandWith(enDoc, enDoc.indexOf("Second"), sentenceRules), [
+    "Second",
+    "Second ",
+    "Second sentence.",
+    enDoc
+  ]);
+
+  // Multi-sentence CJK line including `。`, `？`, `！`, `；`
+  const cjkDoc = "第一句。第二句？第三句！";
+  assert.deepEqual(expandWith(cjkDoc, cjkDoc.indexOf("第二"), sentenceRules), [
+    "第二",
+    "第二句",
+    "第二句？",
+    cjkDoc
+  ]);
+  const cjkSemiDoc = "第一句；第二句。第三句！";
+  assert.deepEqual(expandWith(cjkSemiDoc, cjkSemiDoc.indexOf("第一"), sentenceRules), [
+    "第",
+    "第一句",
+    "第一句；",
+    cjkSemiDoc
+  ]);
+
+  // Quotes wrapping sentence endings (Chinese and English)
+  const cjkQuote = "他说：“你好。”然后走了。";
+  assert.deepEqual(expandWith(cjkQuote, cjkQuote.indexOf("你好"), sentenceRules), [
+    "你好",
+    "你好。",
+    "“你好。”",
+    "：“你好。”",
+    "他说：“你好。”",
+    cjkQuote
+  ]);
+
+  // Multiple sentences inside quotes expand inner sentence -> quote -> outer sentence -> line
+  const multiInsideQuote = "他说：“第一句。第二句。”然后走了。";
+  assert.deepEqual(expandWith(multiInsideQuote, multiInsideQuote.indexOf("第二"), sentenceRules), [
+    "第二",
+    "第二句",
+    "第二句。",
+    "第一句。第二句。",
+    "“第一句。第二句。”",
+    "：“第一句。第二句。”",
+    "他说：“第一句。第二句。”",
+    multiInsideQuote
+  ]);
+
+  const enQuote = 'She said "Hello." Then she left.';
+  assert.deepEqual(expandWith(enQuote, enQuote.indexOf("Hello"), sentenceRules), [
+    "Hello",
+    "Hello.",
+    '"Hello."',
+    ' "Hello."',
+    'She said "Hello."',
+    enQuote
+  ]);
+
+  // Abbreviations, decimals, versions, dotted identifiers, URLs, and inline formatting do NOT cause false breaks
+  const trickyDoc = "Use e.g. This tool and Dr. Smith noted pi is 3.14 in v1.1.0 via foo.bar() and https://a.com/v1.0. Next sentence.";
+  const trickySteps = expandWith(trickyDoc, trickyDoc.indexOf("Smith"), sentenceRules);
+  assert.ok(
+    trickySteps.includes("Use e.g. This tool and Dr. Smith noted pi is 3.14 in v1.1.0 via foo.bar() and https://a.com/v1.0."),
+    `expected full first sentence without abbreviation/decimal split, got: ${JSON.stringify(trickySteps)}`
+  );
+
+  // Markdown bold wrapping trailing period stays attached to the sentence
+  const boldSentence = "Check **bold.** Next sentence.";
+  assert.deepEqual(expandWith(boldSentence, boldSentence.indexOf("bold"), sentenceRules), [
+    "bold",
+    "bold.",
+    "**bold.**",
+    " **bold.**",
+    "Check **bold.**",
+    boldSentence
+  ]);
+
+  // Soft-wrapped multi-line sentence comes after single line and before full paragraph
+  const wrappedDoc = "First sentence starts here\nand continues here. Second sentence.";
+  assert.deepEqual(expandWith(wrappedDoc, wrappedDoc.indexOf("starts"), sentenceRules), [
+    "starts",
+    " starts ",
+    "First sentence starts here",
+    "First sentence starts here\nand continues here.",
+    wrappedDoc
+  ]);
+
+  // Sentences inside lists, blockquotes, and table cells
+  const listSent = "- First item sentence. Second item sentence.";
+  assert.deepEqual(expandWith(listSent, listSent.indexOf("First"), sentenceRules), [
+    "First",
+    "First item sentence.",
+    "First item sentence. Second item sentence.",
+    listSent
+  ]);
+
+  const quoteSent = "> First quote sentence. Second quote sentence.";
+  assert.deepEqual(expandWith(quoteSent, quoteSent.indexOf("First"), sentenceRules), [
+    "First",
+    "First quote sentence.",
+    "First quote sentence. Second quote sentence.",
+    quoteSent
+  ]);
+
+  const tableSent = "| First cell sentence. Second cell sentence. | Other |\n| --- | --- |";
+  assert.deepEqual(expandWith(tableSent, tableSent.indexOf("First"), sentenceRules).slice(0, 4), [
+    "First",
+    "First cell sentence.",
+    "First cell sentence. Second cell sentence.",
+    "| First cell sentence. Second cell sentence. |"
+  ]);
+
+  // Works even when Intl.Segmenter is unavailable (fallback splitter)
+  const intlObj = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter = intlObj.Segmenter;
+  try {
+    intlObj.Segmenter = undefined;
+    assert.deepEqual(expandWith(enDoc, enDoc.indexOf("First"), sentenceRules), [
+      "First",
+      "First ",
+      "First sentence.",
+      enDoc
+    ]);
+    assert.deepEqual(expandWith(cjkQuote, cjkQuote.indexOf("你好"), sentenceRules), [
+      "你好",
+      "你好。",
+      "“你好。”",
+      "：“你好。”",
+      "他说：“你好。”",
+      cjkQuote
+    ]);
+  } finally {
+    intlObj.Segmenter = originalSegmenter;
+  }
+
+  // Default rules (sentence: false) skip sentence layer
+  assert.deepEqual(expandWith(enDoc, enDoc.indexOf("First"), allRules), [
+    "First",
+    "First ",
+    enDoc
+  ]);
+
+  // Multi-line blockquote & callout sentences strip `> ` on single-line sentences and preserve line content
+  const multiQuoteSent = "> First sentence.\n> Second sentence.";
+  assert.deepEqual(expandWith(multiQuoteSent, multiQuoteSent.indexOf("Second"), sentenceRules), [
+    "Second",
+    "Second sentence.",
+    "> Second sentence.",
+    multiQuoteSent
+  ]);
+  const wrappedQuoteSent = "> First line\n> continues here. Second sentence.";
+  assert.deepEqual(expandWith(wrappedQuoteSent, wrappedQuoteSent.indexOf("First"), sentenceRules), [
+    "First",
+    "First line",
+    "> First line",
+    "> First line\n> continues here.",
+    wrappedQuoteSent
+  ]);
+
+  // CJK prose with URL followed directly by `。` splits cleanly
+  const cjkUrl = "访问 https://a.com/x.y。下一句。";
+  assert.deepEqual(expandWith(cjkUrl, cjkUrl.indexOf("访问"), sentenceRules), [
+    "访问",
+    "访问 ",
+    "访问 https://a.com/x.y。",
+    cjkUrl
+  ]);
+
+  // Underscore italic/bold wrapping trailing period splits cleanly
+  const underscoreBold = "Check __bold.__ Next sentence.";
+  assert.ok(expandWith(underscoreBold, underscoreBold.indexOf("bold"), sentenceRules).includes("Check __bold.__"));
+  const underscoreEm = "Check _em._ Next sentence.";
+  assert.ok(expandWith(underscoreEm, underscoreEm.indexOf("em"), sentenceRules).includes("Check _em._"));
+
+  // Inline code ending with sentence punctuation splits cleanly while internal dots stay protected
+  const codeEndSent = "Run `code.` Next sentence.";
+  assert.ok(expandWith(codeEndSent, codeEndSent.indexOf("Run"), sentenceRules).includes("Run `code.`"));
+  const codeInternalDot = "Run `a. b` today. Next sentence.";
+  assert.ok(expandWith(codeInternalDot, codeInternalDot.indexOf("Run"), sentenceRules).includes("Run `a. b` today."));
+
+  // Single-quoted multi-sentence spans and curly apostrophes inside curly quotes
+  const singleQuoteMulti = "She said 'First. Second.' Then she left.";
+  const sqSteps = expandWith(singleQuoteMulti, singleQuoteMulti.indexOf("First"), sentenceRules);
+  assert.ok(sqSteps.includes("First."));
+  assert.ok(sqSteps.includes("First. Second."));
+  assert.ok(sqSteps.includes("'First. Second.'"));
+  assert.ok(sqSteps.includes("She said 'First. Second.'"));
+
+  const curlyAposQuote = "She said ‘I don’t know. Really.’ Next.";
+  const caSteps = expandWith(curlyAposQuote, curlyAposQuote.indexOf("know"), sentenceRules);
+  assert.ok(caSteps.includes("I don’t know."));
+  assert.ok(caSteps.includes("I don’t know. Really."));
+  assert.ok(caSteps.includes("She said ‘I don’t know. Really.’"));
+
+  // CJK word-run step is preserved before sentence in lists, blockquotes, tables, and headings
+  const cjkList = "- 写作很重要。下一句。";
+  assert.deepEqual(expandWith(cjkList, cjkList.indexOf("写"), sentenceRules), [
+    "写作",
+    "写作很重要",
+    "写作很重要。",
+    "写作很重要。下一句。",
+    cjkList
+  ]);
+
+  // Single-sentence paragraph still expands to sentence when rules.line is disabled
+  const singleSentPara = "Only one sentence here.\n\nSecond paragraph.";
+  const sentenceNoLine: SelectionRules = { ...sentenceRules, line: false };
+  assert.deepEqual(expandWith(singleSentPara, singleSentPara.indexOf("Only"), sentenceNoLine), [
+    "Only",
+    "Only ",
+    "Only one sentence here.",
+    singleSentPara
+  ]);
+
+  // Fallback splitter without Intl.Segmenter handles Markdown formatting around sentence endings
+  const intlObj2 = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter2 = intlObj2.Segmenter;
+  try {
+    intlObj2.Segmenter = undefined;
+    assert.ok(expandWith(boldSentence, boldSentence.indexOf("bold"), sentenceRules).includes("Check **bold.**"));
+    assert.ok(expandWith(underscoreEm, underscoreEm.indexOf("em"), sentenceRules).includes("Check _em._"));
+  } finally {
+    intlObj2.Segmenter = originalSegmenter2;
+  }
+
+  // Performance regression guard: 15KB quoted multi-sentence paragraph stays linear and fast
+  const longQuoted = `"${"Check v1.2.3 and foo.bar. ".repeat(600)}" Next.`;
+  const startMs = performance.now();
+  expandSelection(longQuoted, { anchor: 10, head: 15 }, sentenceRules);
+  assert.ok(performance.now() - startMs < 250, "expected O(N) sentence splitting on 15KB quoted paragraph");
+
+  // CJK single quotes `‘…’` surrounded by Hanzi must still pair (both default rules and sentence: true)
+  const cjkSingleQuoteBaseline = "他读了‘红楼 梦’这本书。";
+  const cjkSqBaselineSteps = expandWith(cjkSingleQuoteBaseline, cjkSingleQuoteBaseline.indexOf("红楼"), allRules);
+  assert.ok(cjkSqBaselineSteps.includes("红楼 梦"));
+  assert.ok(cjkSqBaselineSteps.includes("‘红楼 梦’"));
+
+  const cjkSingleQuoteSent = "她说‘你好！再见’然后走了。下一句。";
+  const cjkSqSentSteps = expandWith(cjkSingleQuoteSent, cjkSingleQuoteSent.indexOf("你好"), sentenceRules);
+  assert.ok(cjkSqSentSteps.includes("你好！"));
+  assert.ok(cjkSqSentSteps.includes("你好！再见"));
+  assert.ok(cjkSqSentSteps.includes("‘你好！再见’"));
+  assert.ok(cjkSqSentSteps.includes("她说‘你好！再见’然后走了。"));
+
+  // Mid-line multi-line blockquote sentence must not swallow preceding sentence on line 0
+  const midLineQuoteSent = "> First sentence. Second sentence starts\n> and finishes here. Third sentence.";
+  const midLineSteps = expandWith(midLineQuoteSent, midLineQuoteSent.indexOf("starts"), sentenceRules);
+  assert.ok(!midLineSteps.includes("> First sentence. Second sentence starts\n> and finishes here."));
+
+  // Extra leading spaces after `>` are trimmed on single-line blockquote sentences
+  const spacedQuoteSent = "> First sentence.\n>    Second sentence.";
+  assert.deepEqual(expandWith(spacedQuoteSent, spacedQuoteSent.indexOf("Second"), sentenceRules), [
+    "Second",
+    "Second sentence.",
+    "   Second sentence.",
+    ">    Second sentence.",
+    spacedQuoteSent
+  ]);
+
+  // Trailing possessive apostrophes (`students'`, `teachers'`) do not open fake single-quoted spans
+  const possessiveDoc = "The students' work is done. Next sentence. The teachers' work too.";
+  assert.ok(expandWith(possessiveDoc, possessiveDoc.indexOf("work"), sentenceRules).includes("The students' work is done."));
+
+  // Inline code wrapped in bold at sentence end splits cleanly
+  const boldCodeSent = "Run **`code.`** Next.";
+  assert.ok(expandWith(boldCodeSent, boldCodeSent.indexOf("Run"), sentenceRules).includes("Run **`code.`**"));
 });

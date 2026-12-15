@@ -13,6 +13,9 @@ const PUNCTUATION = /[\p{P}\p{S}]/u;
 const WORD_START = /^[\p{L}\p{M}\p{N}_]/u;
 const EMOJI_MARK = /[\uFE0F\u20E3]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const UPPERCASE_LETTER = /^\p{Lu}/u;
+const LOWERCASE_LETTER = /^\p{Ll}/u;
+const DIGIT_CHAR = /^\p{N}/u;
 
 interface TextSegment {
   segment: string;
@@ -330,10 +333,75 @@ export function isAllowedBoundaryCharacter(character: string, rules: SelectionRu
   return false;
 }
 
+type SubwordKind = "underscore" | "upper" | "lower" | "digit" | "cjk" | "other";
+
+function classifySubwordGrapheme(segment: string): SubwordKind {
+  if (segment === "_") return "underscore";
+  if (UPPERCASE_LETTER.test(segment)) return "upper";
+  if (LOWERCASE_LETTER.test(segment)) return "lower";
+  if (DIGIT_CHAR.test(segment)) return "digit";
+  if (CJK.test(segment)) return "cjk";
+  return "other";
+}
+
+function isSubwordBoundary(
+  kinds: readonly SubwordKind[],
+  index: number
+): boolean {
+  if (index <= 0 || index >= kinds.length) return false;
+  const prev = kinds[index - 1];
+  const curr = kinds[index];
+  const next = index + 1 < kinds.length ? kinds[index + 1] : null;
+
+  if (curr === "underscore") return prev !== "underscore";
+  if (prev === "underscore") return true;
+  if (curr === "digit") return prev !== "digit";
+  if (prev === "digit") return true;
+  if (curr === "cjk") return prev !== "cjk";
+  if (prev === "cjk") return true;
+  if (curr === "upper") {
+    if (prev === "lower" || prev === "other") return true;
+    if (prev === "upper" && next === "lower") return true;
+  }
+  return false;
+}
+
+function findSubwordRangeInGraphemes(
+  graphemes: readonly GraphemeRange[],
+  fromIndex: number,
+  toIndex: number,
+  cursorIndex: number
+): TextRange | null {
+  const count = toIndex - fromIndex + 1;
+  if (count <= 1) return null;
+
+  const kinds: SubwordKind[] = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    kinds[i] = classifySubwordGrapheme(graphemes[fromIndex + i].segment);
+  }
+
+  const relCursor = cursorIndex - fromIndex;
+  let segStart = relCursor;
+  while (segStart > 0 && !isSubwordBoundary(kinds, segStart)) {
+    segStart -= 1;
+  }
+  let segEnd = relCursor;
+  while (segEnd + 1 < count && !isSubwordBoundary(kinds, segEnd + 1)) {
+    segEnd += 1;
+  }
+
+  if (segStart === 0 && segEnd === count - 1) return null;
+  return {
+    from: graphemes[fromIndex + segStart].from,
+    to: graphemes[fromIndex + segEnd].to
+  };
+}
+
 export function expandWord(
   text: string,
   offset: number,
-  lineGraphemes?: Map<number, GraphemeRange[]>
+  lineGraphemes?: Map<number, GraphemeRange[]>,
+  subword = false
 ): TextRange | null {
   if (text.length === 0 || offset < 0) return null;
   const clampedOffset = offset >= text.length ? text.length - 1 : offset;
@@ -389,6 +457,28 @@ export function expandWord(
 
     const from = win.graphemes[fromIndex].from;
     const to = win.graphemes[toIndex].to;
+
+    if (subword) {
+      const subRange = findSubwordRangeInGraphemes(win.graphemes, fromIndex, toIndex, index);
+      if (subRange) {
+        const subRun = text.slice(subRange.from, subRange.to);
+        if (wordSegmenter && CJK.test(subRun)) {
+          const relativeOffset = current.from - subRange.from;
+          for (const segment of wordSegmenter.segment(subRun)) {
+            const segStart = segment.index;
+            const segEnd = segStart + segment.segment.length;
+            if (relativeOffset >= segStart && relativeOffset < segEnd) {
+              if (segEnd - segStart < subRun.length) {
+                return { from: subRange.from + segStart, to: subRange.from + segEnd };
+              }
+              break;
+            }
+          }
+        }
+        return subRange;
+      }
+    }
+
     const run = text.slice(from, to);
     if (wordSegmenter && CJK.test(run)) {
       const relativeOffset = current.from - from;

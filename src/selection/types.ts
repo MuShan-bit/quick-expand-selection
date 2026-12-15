@@ -12,6 +12,8 @@ export interface SelectionRules {
   whitespace: boolean;
   punctuation: boolean;
   pairs: boolean;
+  subword: boolean;
+  sentence: boolean;
   line: boolean;
   list: boolean;
   blockquote: boolean;
@@ -174,6 +176,8 @@ export const DEFAULT_RULES: SelectionRules = {
   whitespace: true,
   punctuation: true,
   pairs: true,
+  subword: false,
+  sentence: false,
   line: true,
   list: true,
   blockquote: true,
