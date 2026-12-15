@@ -347,3 +347,157 @@ test("history rebuilds DocumentContext when document text changes", () => {
   assert.equal(history.context?.text, text);
   assert.equal(text.slice(selections[0].anchor, selections[0].head), "planet");
 });
+
+test("windowed grapheme segmentation on long single lines matches full-line Intl.Segmenter across Unicode boundaries", () => {
+  // Build a >10KB single line placing ZWJ emoji, combining diacritics, flag RI chains,
+  // and >1500-char non-BMP words right across the 512-char and 4096-char window boundaries.
+  const pad = "alpha beta gamma ".repeat(260); // ~4420 chars (> 4096)
+  const zwj = "👨‍👩‍👧‍👦";
+  const flagChain = "🇨🇳🇺🇳🇺🇸🇯🇵🇬🇧".repeat(40);
+  const combiningWord = `cafe${"\u0301\u0308".repeat(20)}word`;
+  const longNonBmpWord = "𠀀𠀁𝐀𝐁".repeat(400); // > 3200 code units spanning multiple window expansions
+  const longSingleLine =
+    `${pad} ${zwj} ${flagChain} ${combiningWord} ${longNonBmpWord} ${pad}\r\nsecond line`;
+
+  const probes: Array<{ label: string; offset: number }> = [
+    { label: "ZWJ middle", offset: longSingleLine.indexOf(zwj) + 3 },
+    { label: "flag chain middle", offset: longSingleLine.indexOf(flagChain) + 18 },
+    { label: "combining word", offset: longSingleLine.indexOf(combiningWord) + 12 },
+    { label: "long non-BMP word", offset: longSingleLine.indexOf(longNonBmpWord) + 1500 },
+    { label: "CRLF line end", offset: longSingleLine.indexOf("\r\n") }
+  ];
+
+  // Compare windowed context against a context pre-populated with full-line Intl.Segmenter graphemes
+  type IntlSegmenterCtor = new (
+    locales?: string | string[],
+    options?: { granularity?: "grapheme" | "word" | "sentence" }
+  ) => { segment(input: string): Iterable<{ segment: string; index: number }> };
+  const SegmenterCtor = (Intl as unknown as { Segmenter: IntlSegmenterCtor }).Segmenter;
+  const fullSegmenter = new SegmenterCtor(undefined, { granularity: "grapheme" });
+  const line0End = longSingleLine.indexOf("\n") + 1;
+  const fullGraphemes = [...fullSegmenter.segment(longSingleLine.slice(0, line0End))].map((item) => ({
+    from: item.index,
+    to: item.index + item.segment.length,
+    segment: item.segment
+  }));
+
+  for (const probe of probes) {
+    const windowedContext = createDocumentContext(longSingleLine);
+    const fullContext = createDocumentContext(longSingleLine);
+    fullContext.lineGraphemes.set(0, fullGraphemes);
+
+    let winSel: SelectionState = { anchor: probe.offset, head: probe.offset };
+    let fullSel: SelectionState = { anchor: probe.offset, head: probe.offset };
+
+    for (let step = 0; step < 5; step += 1) {
+      const winNext = expandSelection(longSingleLine, winSel, allRules, windowedContext);
+      const fullNext = expandSelection(longSingleLine, fullSel, allRules, fullContext);
+      assert.deepEqual(winNext, fullNext, `${probe.label} step ${step} mismatch`);
+      winSel = { anchor: winNext.from, head: winNext.to };
+      fullSel = { anchor: fullNext.from, head: fullNext.to };
+    }
+  }
+
+  // Huge (>4096) all-word manual selection on a long line still expands outward accurately
+  const hugeWord = "a".repeat(6000);
+  const hugeWordLine = `prefix ${hugeWord} suffix`;
+  const innerSliceFrom = hugeWordLine.indexOf(hugeWord) + 50;
+  const innerSliceTo = innerSliceFrom + 5000;
+  const expandedHugeWord = expandSelection(
+    hugeWordLine,
+    { anchor: innerSliceFrom, head: innerSliceTo },
+    { ...allRules, whitespace: false, punctuation: false }
+  );
+  assert.equal(hugeWordLine.slice(expandedHugeWord.from, expandedHugeWord.to), hugeWord);
+
+  // Huge (>4096) mixed-content manual selection bails out cleanly without misclassifying as a word run
+  const hugeMixed = `${pad} target ${pad}`;
+  const mixedExpanded = expandSelection(
+    hugeMixed,
+    { anchor: 100, head: 6000 },
+    { ...allRules, pairs: false }
+  );
+  assert.ok(mixedExpanded.from <= 100 && mixedExpanded.to >= 6000);
+
+  // Regression: >4096 non-BMP word run with leftWin === rightWin window aliasing must not stale toIndex
+  const aliasEmojis = "😀".repeat(4000);
+  const aliasA1 = "a".repeat(600);
+  const aliasNonBmp = "𠀀".repeat(2200); // 4400 code units (>4096), no safe split points
+  const aliasA2 = "a".repeat(100);
+  const aliasText = `xy${aliasEmojis}!${aliasA1}${aliasNonBmp}${aliasA2}! end`;
+  const aliasRunStart = aliasText.indexOf(aliasA1);
+  const aliasExpectedEnd = aliasRunStart + aliasA1.length + aliasNonBmp.length + aliasA2.length;
+  const aliasExpanded = expandSelection(
+    aliasText,
+    { anchor: aliasRunStart + 550, head: aliasRunStart + aliasA1.length + aliasNonBmp.length - 10 },
+    allRules
+  );
+  assert.deepEqual(aliasExpanded, { from: aliasRunStart, to: aliasExpectedEnd });
+
+  // CJK word segmentation & EOF cursor on a >4096-char single line without trailing newline
+  const cjkLongLine = `${"测试性能优化文本".repeat(600)} 快速扩选功能测试🚀`;
+  const cjkTargetOffset = cjkLongLine.indexOf("扩选");
+  const cjkWinCtx = createDocumentContext(cjkLongLine);
+  const cjkFullCtx = createDocumentContext(cjkLongLine);
+  cjkFullCtx.lineGraphemes.set(
+    0,
+    [...fullSegmenter.segment(cjkLongLine)].map((item) => ({
+      from: item.index,
+      to: item.index + item.segment.length,
+      segment: item.segment
+    }))
+  );
+  for (const offset of [cjkTargetOffset, cjkLongLine.length]) {
+    let wSel: SelectionState = { anchor: offset, head: offset };
+    let fSel: SelectionState = { anchor: offset, head: offset };
+    for (let step = 0; step < 4; step += 1) {
+      const wNext = expandSelection(cjkLongLine, wSel, allRules, cjkWinCtx);
+      const fNext = expandSelection(cjkLongLine, fSel, allRules, cjkFullCtx);
+      assert.deepEqual(wNext, fNext, `CJK/EOF offset ${offset} step ${step} mismatch`);
+      wSel = { anchor: wNext.from, head: wNext.to };
+      fSel = { anchor: fNext.from, head: fNext.to };
+    }
+  }
+
+  // Fallback parity when Intl.Segmenter is unavailable on a >4096-char line
+  const intlObject = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter = intlObject.Segmenter;
+  try {
+    intlObject.Segmenter = undefined;
+    const fallbackLine = `${"alpha beta ".repeat(500)}foo𝐀𝐁bar 🚀`;
+    const mathPos = fallbackLine.indexOf("𝐀") + 1;
+    const emojiPos = fallbackLine.indexOf("🚀") + 1;
+    const mathExpanded = expandSelection(fallbackLine, { anchor: mathPos, head: mathPos }, allRules);
+    assert.equal(fallbackLine.slice(mathExpanded.from, mathExpanded.to), "foo𝐀𝐁bar");
+    const emojiExpanded = expandSelection(fallbackLine, { anchor: emojiPos, head: emojiPos }, allRules);
+    assert.equal(fallbackLine.slice(emojiExpanded.from, emojiExpanded.to), "🚀");
+  } finally {
+    intlObject.Segmenter = originalSegmenter;
+  }
+});
+
+test("windowed grapheme segmentation keeps 400KB single-line collapsed cursor expand fast", () => {
+  // Build a ~400KB single-line minified JSON payload
+  const entry = '{"id":12345,"name":"alpha_beta_gamma","tags":["one","two","three"],"active":true},';
+  const count = Math.ceil((400 * 1024) / entry.length);
+  const bigLine = `[${entry.repeat(count)}null]`;
+  const targetOffset = Math.floor(bigLine.length / 2);
+  const wordOffset = bigLine.indexOf("alpha_beta_gamma", targetOffset) + 6;
+
+  // Warm up Intl.Segmenter once on a tiny string so JIT/ICU init doesn't skew timing
+  expandSelection("warmup word", { anchor: 2, head: 2 }, allRules);
+
+  const context = createDocumentContext(bigLine);
+  const startMs = performance.now();
+  const wordRange = expandSelection(bigLine, { anchor: wordOffset, head: wordOffset }, allRules, context);
+  const elapsedMs = performance.now() - startMs;
+
+  assert.equal(bigLine.slice(wordRange.from, wordRange.to), "alpha_beta_gamma");
+  // Full-line cache entry must NOT have been populated for a localized 400KB single-line lookup
+  assert.equal(context.lineGraphemes.has(0), false);
+  // Regression guard: previously ~71ms on 400KB single line; windowed should finish well under 15ms
+  assert.ok(
+    elapsedMs < 15,
+    `400KB single-line first expand took ${elapsedMs.toFixed(2)}ms (expected < 15ms)`
+  );
+});
