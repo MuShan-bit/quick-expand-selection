@@ -10,12 +10,13 @@ English | [简体中文](README.zh-CN.md)
 
 ## Features
 
-- **Layered, Markdown-aware expansion** — Smoothly expands from the innermost token outward through inline formatting, lines, paragraphs, lists, code blocks, LaTeX math, heading sections, document body, and the full document.
+- **Layered, Markdown-aware expansion** — Smoothly expands from the innermost token outward through inline formatting, lines, paragraphs, lists, blockquotes/callouts, tables, code blocks, LaTeX math, YAML frontmatter properties, heading sections, document body, and the full document.
 - **Inner-then-outer delimiter matching** — Selects inner content first, then includes the surrounding delimiters for:
   - Brackets and quotes: `(...)`, `[...]`, `{...}`, `"..."`, `'...'`
-  - Markdown inline syntax: `**bold**`, `__underline__`, `~~strikethrough~~`, `==highlight==`, `` `code` ``, ```` ``code`` ````
-  - Obsidian wikilinks: `[[Note|Alias]]`
+  - Markdown inline syntax: `**bold**`, `__underline__`, `~~strikethrough~~`, `==highlight==`, `` `code` ``, ```` ``code`` ````, links `[text](url)`, images `![alt](url)`, linked images `[![alt](img)](url)`
+  - Obsidian syntax: wikilinks `[[Note|Alias]]`, embeds `![[Note|Alias]]`, comments `%%...%%` (single-line and multi-line), and nested tags `#nested/tag`
   - CJK brackets and quotes: `（…）`, `【…】`, `「…」`, `『…』`, `《…》`, `“…”`, `‘…’`
+- **Blockquotes, Callouts, Tables, and YAML Frontmatter** — Expands nested `> >` blockquotes and Obsidian Callouts (`> [!note]`), GFM tables (`cell content → cell → row → table`), and YAML frontmatter properties (`value → key-value → frontmatter content → full frontmatter`).
 - **IDE-style fenced code blocks** — Handles string quotes safely (even with apostrophes like `"don't"`), distinguishes single-line vs. multi-line brackets, selects the inner code body before the full fenced block, and ignores `#` comments so they never break Markdown heading sections.
 - **Nested LaTeX math support** — Expands nested environments innermost-first (e.g., `\begin{aligned}` inside `$$...$$`) while ignoring plain currency amounts like `$5 ... $10`.
 - **CJK word segmentation** — Uses `Intl.Segmenter` so a collapsed cursor in Chinese or Japanese prose selects an individual word before expanding to the full character run.
@@ -122,9 +123,11 @@ Open **Settings → Quick Expand Selection** to enable or disable individual exp
 | :--- | :---: | :--- |
 | **Whitespace** | On | Treat consecutive spaces and tabs as intermediate expansion boundaries. |
 | **Punctuation and symbols** | On | Treat adjacent punctuation and symbols as intermediate expansion boundaries (and include them in non-whitespace tokens). |
-| **Pairs and inline syntax** | On | Expand inner-then-outer across brackets, quotes, Obsidian wikilinks (`[[...]]`), and Markdown inline formatting (`**...**`, `~~...~~`, `==...==`, `` `...` ``). |
+| **Pairs and inline syntax** | On | Expand inner-then-outer across brackets, quotes, Markdown links/images (`[text](url)`, `![alt](url)`), Obsidian wikilinks/embeds/comments/tags (`[[...]]`, `![[...]]`, `%%...%%`, `#nested/tag`), and Markdown inline formatting (`**...**`, `~~...~~`, `==...==`, `` `...` ``). |
 | **Paragraphs and lines** | On | Expand to the current line, then to the enclosing paragraph. |
 | **List hierarchy** | On | Expand through list-item content, list item with marker, nested list block, and parent list blocks. |
+| **Blockquotes and callouts** | On | Expand through blockquote line content, blockquote line, Obsidian Callout body, and nested blockquote blocks. |
+| **Markdown tables** | On | Expand through table cell content, cell with pipes, table row, and full table block. |
 | **Code blocks** | On | Use IDE-style pair/line/body/fence expansion inside fenced code blocks. |
 | **LaTeX** | On | Recognize inline math (`$...$`, `\(...\)`), display math (`$$...$$`, `\[...\]`), and `\begin{...}...\end{...}` environments. |
 | **Heading hierarchy** | On | Expand the current heading line and progressively through enclosing heading sections. |

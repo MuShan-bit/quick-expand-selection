@@ -18,6 +18,8 @@ const allRules: SelectionRules = {
   pairs: true,
   line: true,
   list: true,
+  blockquote: true,
+  table: true,
   code: true,
   latex: true,
   heading: true
@@ -1220,8 +1222,17 @@ test("flushes inline code runs at list, blockquote, and setext/thematic-break bo
   );
   assert.equal(selected(multilineInQuote, quoteStartInner), "$$\n> to start");
   assert.equal(selected(multilineInQuote, quoteStartOuter), "`$$\n> to start`");
+  const quoteLineContent = expandSelection(multilineInQuote, at(multilineInQuote, "and"), noBoundaryRules);
+  assert.equal(selected(multilineInQuote, quoteLineContent), "to start` and `$$`");
   assert.equal(
-    selected(multilineInQuote, expandSelection(multilineInQuote, at(multilineInQuote, "and"), noBoundaryRules)),
+    selected(
+      multilineInQuote,
+      expandSelection(
+        multilineInQuote,
+        { anchor: quoteLineContent.from, head: quoteLineContent.to },
+        noBoundaryRules
+      )
+    ),
     "> to start` and `$$`"
   );
 
@@ -2029,8 +2040,10 @@ test("does not merge adjacent paragraphs when expanding from single or consecuti
   const fmBlank = withFrontmatter.indexOf("title: Note\n\n") + "title: Note\n".length;
   const fm1 = expandSelection(withFrontmatter, { anchor: fmBlank, head: fmBlank }, allRules);
   const fm2 = expandSelection(withFrontmatter, { anchor: fm1.from, head: fm1.to }, allRules);
+  const fm3 = expandSelection(withFrontmatter, { anchor: fm2.from, head: fm2.to }, allRules);
   assert.equal(selected(withFrontmatter, fm1), "\n");
-  assert.equal(selected(withFrontmatter, fm2), "---\ntitle: Note\n\nauthor: Me\n---");
+  assert.equal(selected(withFrontmatter, fm2), "title: Note\n\nauthor: Me");
+  assert.equal(selected(withFrontmatter, fm3), "---\ntitle: Note\n\nauthor: Me\n---");
 
   const afterFmBlank = withFrontmatter.indexOf("---\n\n\n") + "---\n".length;
   const afterFm1 = expandSelection(withFrontmatter, { anchor: afterFmBlank, head: afterFmBlank }, allRules);
@@ -2167,7 +2180,9 @@ test("keeps single-line boundary pair scanning scoped to the current line when e
   // 1. YAML frontmatter with unclosed parenthesis must not leak past --- into body
   const fmDoc = "---\ntitle: (draft\n---\n\nBody (ok) extra )";
   const fmNext = expandSelection(fmDoc, at(fmDoc, "draft"), allRules);
-  assert.equal(selected(fmDoc, fmNext), ": (draft");
+  assert.equal(selected(fmDoc, fmNext), "(draft");
+  const fmProp = expandSelection(fmDoc, { anchor: fmNext.from, head: fmNext.to }, allRules);
+  assert.equal(selected(fmDoc, fmProp), "title: (draft");
 
   // 2. Heading line with rules.heading disabled must not match across blank line
   const headingDoc = "# Heading (open\n\nBody close)";
@@ -2838,6 +2853,8 @@ test("defaults missing pairs rule to true for backward compatibility with v1.1.1
     ...getDefaultSelectionRules(),
     punctuation: false,
     pairs: true,
+    blockquote: true,
+    table: true,
     heading: false
   });
 
@@ -3147,5 +3164,287 @@ test("expands Obsidian single-line and multi-line comments (%%...%%) and nested 
   assert.notEqual(
     selected(nestedTagDoc, expandSelection(nestedTagDoc, at(nestedTagDoc, "obsidian"), noPairs)),
     "#project/obsidian/plugin"
+  );
+});
+
+test("expands blockquotes, nested blockquotes, and Obsidian Callouts layer by layer", () => {
+  // Simple multi-line blockquote separated from surrounding paragraphs
+  const quoteDoc = "Intro paragraph\n\n> First quoted line\n> Second quoted line\n\nOutro paragraph";
+  assert.deepEqual(
+    expandSteps(quoteDoc, { anchor: quoteDoc.indexOf("First"), head: quoteDoc.indexOf("First") }),
+    [
+      "First",
+      "First quoted line",
+      "> First quoted line",
+      "> First quoted line\n> Second quoted line",
+      quoteDoc
+    ]
+  );
+
+  // Nested blockquote: inner line -> inner block -> outer block -> document
+  const nestedQuote = [
+    "> Outer top",
+    "> > Inner first line",
+    "> > Inner second line",
+    "> Outer bottom"
+  ].join("\n");
+  assert.deepEqual(
+    expandSteps(nestedQuote, { anchor: nestedQuote.indexOf("Inner"), head: nestedQuote.indexOf("Inner") }),
+    [
+      "Inner",
+      "Inner first line",
+      "> > Inner first line",
+      "> > Inner first line\n> > Inner second line",
+      nestedQuote
+    ]
+  );
+
+  // Obsidian Callout (with foldable marker): word -> body line -> callout body -> full callout -> document
+  const calloutDoc = [
+    "Before",
+    "",
+    "> [!tip]+ Quick Tip",
+    "> First body line",
+    "> Second body line",
+    "",
+    "After"
+  ].join("\n");
+  assert.deepEqual(
+    expandSteps(calloutDoc, { anchor: calloutDoc.indexOf("First"), head: calloutDoc.indexOf("First") }),
+    [
+      "First",
+      "First body line",
+      "> First body line",
+      "> First body line\n> Second body line",
+      "> [!tip]+ Quick Tip\n> First body line\n> Second body line",
+      calloutDoc
+    ]
+  );
+
+  // Nested callout inside an outer blockquote
+  const nestedCallout = [
+    "> Outer intro",
+    "> > [!warning] Watch out",
+    "> > Nested line one",
+    "> > Nested line two",
+    "> Outer end"
+  ].join("\n");
+  assert.deepEqual(
+    expandSteps(nestedCallout, { anchor: nestedCallout.indexOf("Nested"), head: nestedCallout.indexOf("Nested") }),
+    [
+      "Nested",
+      "Nested line one",
+      "> > Nested line one",
+      "> > Nested line one\n> > Nested line two",
+      "> > [!warning] Watch out\n> > Nested line one\n> > Nested line two",
+      nestedCallout
+    ]
+  );
+
+  // CRLF blockquote must not emit a phantom 1-byte \r step
+  const crlfQuote = "> hello\r\n> world";
+  assert.deepEqual(
+    expandSteps(crlfQuote, { anchor: crlfQuote.indexOf("hello"), head: crlfQuote.indexOf("hello") }),
+    ["hello", "> hello\r", crlfQuote]
+  );
+
+  // Disabled blockquote rule falls back to normal paragraph expansion
+  const noQuoteRules: SelectionRules = { ...allRules, blockquote: false };
+  const plainSteps: string[] = [];
+  let state: SelectionState = { anchor: quoteDoc.indexOf("First"), head: quoteDoc.indexOf("First") };
+  for (let i = 0; i < 6; i += 1) {
+    const next = expandSelection(quoteDoc, state, noQuoteRules);
+    if (next.from === state.anchor && next.to === state.head) break;
+    plainSteps.push(selected(quoteDoc, next));
+    state = { anchor: next.from, head: next.to };
+  }
+  assert.ok(!plainSteps.includes("First quoted line"));
+  assert.ok(plainSteps.includes("> First quoted line"));
+  assert.ok(plainSteps.includes("> First quoted line\n> Second quoted line"));
+});
+
+test("expands Markdown tables from cell content to cell, row, and full table", () => {
+  const tableDoc = [
+    "Intro",
+    "",
+    "| Name | Description |",
+    "| --- | :---: |",
+    "| Alpha | **bold value** here |",
+    "| Beta | escaped \\| pipe |",
+    "",
+    "Outro"
+  ].join("\n");
+
+  // Cell with Markdown formatting -> bold -> cell content -> cell with pipes -> row -> table -> doc
+  assert.deepEqual(
+    expandSteps(tableDoc, { anchor: tableDoc.indexOf("bold"), head: tableDoc.indexOf("bold") }),
+    [
+      "bold",
+      "bold value",
+      "**bold value**",
+      "**bold value** here",
+      "| **bold value** here |",
+      "| Alpha | **bold value** here |",
+      [
+        "| Name | Description |",
+        "| --- | :---: |",
+        "| Alpha | **bold value** here |",
+        "| Beta | escaped \\| pipe |"
+      ].join("\n"),
+      tableDoc
+    ]
+  );
+
+  // Escaped pipe inside a table cell does not split the cell
+  assert.deepEqual(
+    expandSteps(tableDoc, { anchor: tableDoc.indexOf("escaped"), head: tableDoc.indexOf("escaped") }),
+    [
+      "escaped",
+      "escaped \\| pipe",
+      "| escaped \\| pipe |",
+      "| Beta | escaped \\| pipe |",
+      [
+        "| Name | Description |",
+        "| --- | :---: |",
+        "| Alpha | **bold value** here |",
+        "| Beta | escaped \\| pipe |"
+      ].join("\n"),
+      tableDoc
+    ]
+  );
+
+  // Pipe-less outer borders table
+  const outerlessTable = "Col A | Col B\n--- | ---\nval one | val two";
+  assert.deepEqual(
+    expandSteps(outerlessTable, { anchor: outerlessTable.indexOf("one"), head: outerlessTable.indexOf("one") }),
+    [
+      "one",
+      "val one",
+      "val one |",
+      "val one | val two",
+      outerlessTable
+    ]
+  );
+
+  // Table nested inside a blockquote
+  const quotedTable = [
+    "> Notes:",
+    "> | Key | Val |",
+    "> | --- | --- |",
+    "> | k1 | v1 v2 |"
+  ].join("\n");
+  assert.deepEqual(
+    expandSteps(quotedTable, { anchor: quotedTable.indexOf("v1"), head: quotedTable.indexOf("v1") }),
+    [
+      "v1",
+      "v1 v2",
+      "| v1 v2 |",
+      "| k1 | v1 v2 |",
+      "> | k1 | v1 v2 |",
+      "> | Key | Val |\n> | --- | --- |\n> | k1 | v1 v2 |",
+      quotedTable
+    ]
+  );
+
+  // 1-column CRLF table has no phantom 1-byte \r step
+  const crlfSingleCol = "| Header |\r\n| --- |\r\n| Cell |";
+  assert.deepEqual(
+    expandSteps(crlfSingleCol, { anchor: crlfSingleCol.indexOf("Header"), head: crlfSingleCol.indexOf("Header") }),
+    ["Header", "| Header |", crlfSingleCol]
+  );
+
+  // Disabled table rule skips cell/table layers
+  const noTable: SelectionRules = { ...allRules, table: false };
+  const firstAfterWord = expandSelection(tableDoc, at(tableDoc, "Alpha"), noTable);
+  assert.notEqual(selected(tableDoc, firstAfterWord), "| Alpha |");
+  assert.equal(selected(tableDoc, firstAfterWord), "| Alpha | **");
+});
+
+test("expands YAML frontmatter properties, lists, nested values, and block content", () => {
+  const fmDoc = [
+    "---",
+    "title: Quick Expand Selection",
+    "tags:",
+    "  - obsidian plugin",
+    "  - markdown",
+    "meta:",
+    "  author: Alice Smith",
+    "  version: 2",
+    "aliases: [qes, expand]",
+    "---",
+    "",
+    "Body text"
+  ].join("\n");
+  const fmContent = fmDoc.slice(4, fmDoc.indexOf("\n---"));
+  const fmFull = fmDoc.slice(0, fmDoc.indexOf("\n---") + 4);
+
+  // Single-line property value -> key-value -> frontmatter content -> frontmatter block -> doc
+  assert.deepEqual(
+    expandSteps(fmDoc, { anchor: fmDoc.indexOf("Expand"), head: fmDoc.indexOf("Expand") }),
+    [
+      "Expand",
+      "Quick Expand Selection",
+      "title: Quick Expand Selection",
+      fmContent,
+      fmFull,
+      fmDoc
+    ]
+  );
+
+  // Multi-line YAML list item value -> list item line -> full list value -> key-value -> content -> block
+  assert.deepEqual(
+    expandSteps(fmDoc, { anchor: fmDoc.indexOf("obsidian"), head: fmDoc.indexOf("obsidian") }),
+    [
+      "obsidian",
+      "obsidian plugin",
+      "  - obsidian plugin",
+      "  - obsidian plugin\n  - markdown",
+      "tags:\n  - obsidian plugin\n  - markdown",
+      fmContent,
+      fmFull,
+      fmDoc
+    ]
+  );
+
+  // Nested YAML object property value -> nested line -> object value -> parent key-value -> content -> block
+  assert.deepEqual(
+    expandSteps(fmDoc, { anchor: fmDoc.indexOf("Alice"), head: fmDoc.indexOf("Alice") }),
+    [
+      "Alice",
+      "Alice Smith",
+      "  author: Alice Smith",
+      "  author: Alice Smith\n  version: 2",
+      "meta:\n  author: Alice Smith\n  version: 2",
+      fmContent,
+      fmFull,
+      fmDoc
+    ]
+  );
+
+  // Inline YAML array supports pair expansion before full property
+  assert.deepEqual(
+    expandSteps(fmDoc, { anchor: fmDoc.indexOf("qes"), head: fmDoc.indexOf("qes") }),
+    [
+      "qes",
+      "qes, expand",
+      "[qes, expand]",
+      "aliases: [qes, expand]",
+      fmContent,
+      fmFull,
+      fmDoc
+    ]
+  );
+
+  // CRLF frontmatter single-word property value has no phantom \r step
+  const crlfFm = "---\r\ntitle: Note\r\nauthor: Me\r\n---\r\n\r\nBody";
+  assert.deepEqual(
+    expandSteps(crlfFm, { anchor: crlfFm.indexOf("Note"), head: crlfFm.indexOf("Note") }),
+    [
+      "Note",
+      "title: Note\r",
+      "title: Note\r\nauthor: Me\r",
+      "---\r\ntitle: Note\r\nauthor: Me\r\n---\r",
+      crlfFm
+    ]
   );
 });

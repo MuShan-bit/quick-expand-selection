@@ -8,6 +8,8 @@ const DEFAULT_RULES = {
     pairs: true,
     line: true,
     list: true,
+    blockquote: true,
+    table: true,
     code: true,
     latex: true,
     heading: true
@@ -1031,22 +1033,211 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
 
 const FRONTMATTER_OPEN = /^---\s*$/u;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
+const YAML_TOP_LEVEL_KEY = /^([^:\s#-][^:\r\n]*?)[ \t]*:(?:([ \t]+)(.*)|[ \t]*)$/u;
+const YAML_BLOCK_SCALAR_HEADER = /^[|>][+-]?\d*[+-]?[ \t]*(?:#.*)?$/u;
+const YAML_LIST_ITEM_VALUE = /^([ \t]*)-[ \t]+(.+)$/u;
+const YAML_NESTED_KEY_VALUE = /^([ \t]+)([^:\s#-][^:\r\n]*?)[ \t]*:[ \t]+(.+)$/u;
 function parseFrontmatter(lines, textLength) {
     if (lines.length < 2 || !FRONTMATTER_OPEN.test(lines[0].text))
         return null;
     for (let index = 1; index < lines.length; index += 1) {
         if (FRONTMATTER_CLOSE.test(lines[index].text)) {
             const range = { from: 0, to: lines[index].end };
+            const contentRange = index >= 2 ? { from: lines[1].start, to: lines[index - 1].end } : null;
             const bodyRange = index + 1 < lines.length
                 ? { from: lines[index + 1].start, to: textLength }
                 : null;
-            return { range, bodyRange, endLine: index };
+            return { range, contentRange, bodyRange, endLine: index };
         }
     }
     return null;
 }
 function isLineInsideFrontmatter(frontmatter, lineIndex) {
     return frontmatter !== null && lineIndex <= frontmatter.endLine;
+}
+function parseFrontmatterProperties(lines, frontmatter) {
+    const properties = [];
+    const lastContentLine = frontmatter.endLine - 1;
+    for (let lineIndex = 1; lineIndex <= lastContentLine; lineIndex += 1) {
+        const raw = lines[lineIndex].text;
+        const lineText = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+        const keyMatch = lineText.match(YAML_TOP_LEVEL_KEY);
+        if (!keyMatch)
+            continue;
+        const restAfterColon = keyMatch[3] ?? "";
+        const trimmedRest = restAfterColon.trim();
+        const isBlockScalar = trimmedRest.length > 0 && YAML_BLOCK_SCALAR_HEADER.test(trimmedRest);
+        const hasInlineValue = trimmedRest.length > 0 && !isBlockScalar;
+        let propEndLine = lineIndex;
+        let cursor = lineIndex + 1;
+        let lastNonBlankContinuation = lineIndex;
+        while (cursor <= lastContentLine) {
+            const nextRaw = lines[cursor].text;
+            const nextText = nextRaw.endsWith("\r") ? nextRaw.slice(0, -1) : nextRaw;
+            if (isBlankLine(nextText)) {
+                cursor += 1;
+                continue;
+            }
+            const isIndented = /^[ \t]+\S/u.test(nextText);
+            const isColumnZeroListItem = !hasInlineValue && /^-(?:[ \t]+|$)/u.test(nextText);
+            if (isIndented || isColumnZeroListItem) {
+                lastNonBlankContinuation = cursor;
+                cursor += 1;
+                continue;
+            }
+            break;
+        }
+        propEndLine = lastNonBlankContinuation;
+        let valueRange = null;
+        if (propEndLine > lineIndex) {
+            if (hasInlineValue) {
+                const colonIdx = lineText.indexOf(":");
+                let valueStart = colonIdx + 1;
+                while (valueStart < lineText.length && isInlineWhitespace(lineText[valueStart])) {
+                    valueStart += 1;
+                }
+                valueRange = {
+                    from: lines[lineIndex].start + valueStart,
+                    to: lines[propEndLine].end
+                };
+            }
+            else {
+                // Multi-line YAML list or block scalar value starts on the first continuation line
+                let firstValueLine = lineIndex + 1;
+                while (firstValueLine < propEndLine && isBlankLine(lines[firstValueLine].text)) {
+                    firstValueLine += 1;
+                }
+                valueRange = {
+                    from: lines[firstValueLine].start,
+                    to: lines[propEndLine].end
+                };
+            }
+        }
+        else if (hasInlineValue) {
+            const colonIdx = lineText.indexOf(":");
+            let valueStart = colonIdx + 1;
+            while (valueStart < lineText.length && isInlineWhitespace(lineText[valueStart])) {
+                valueStart += 1;
+            }
+            const lineContentEnd = getLineContentEnd(lines[lineIndex]);
+            let valueEnd = lineContentEnd;
+            while (valueEnd > lines[lineIndex].start + valueStart &&
+                isInlineWhitespace(lines[lineIndex].text[valueEnd - lines[lineIndex].start - 1])) {
+                valueEnd -= 1;
+            }
+            if (lines[lineIndex].start + valueStart < valueEnd) {
+                valueRange = {
+                    from: lines[lineIndex].start + valueStart,
+                    to: valueEnd
+                };
+            }
+        }
+        properties.push({
+            startLine: lineIndex,
+            endLine: propEndLine,
+            range: { from: lines[lineIndex].start, to: lines[propEndLine].end },
+            valueRange
+        });
+        lineIndex = propEndLine;
+    }
+    return properties;
+}
+function getDocumentFrontmatterProperties(context) {
+    if (!context.frontmatter)
+        return [];
+    if (!context.frontmatterProperties) {
+        context.frontmatterProperties = parseFrontmatterProperties(context.lines, context.frontmatter);
+    }
+    return context.frontmatterProperties;
+}
+function getFrontmatterExpansionInfo(context, range) {
+    const { frontmatter, lines, text } = context;
+    if (!frontmatter || !rangeContains(frontmatter.range, range))
+        return null;
+    const lineIndex = lineNumberAt(text, clamp(range.from, 0, text.length), lines);
+    const currentLine = lines[lineIndex];
+    const properties = getDocumentFrontmatterProperties(context);
+    const property = properties.find((prop) => rangeContains(prop.range, range)) ?? null;
+    const ranges = [];
+    let inlineScope = null;
+    if (property) {
+        if (lineIndex > property.startLine && currentLine) {
+            const rawLine = currentLine.text;
+            const lineText = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+            const lineContentEnd = getLineContentEnd(currentLine);
+            const listItemMatch = lineText.match(YAML_LIST_ITEM_VALUE);
+            const nestedKeyMatch = !listItemMatch ? lineText.match(YAML_NESTED_KEY_VALUE) : null;
+            let subValueStartOffset = -1;
+            if (listItemMatch) {
+                subValueStartOffset = lineText.indexOf(listItemMatch[2], listItemMatch[1].length + 1);
+            }
+            else if (nestedKeyMatch) {
+                const colonIdx = lineText.indexOf(":", nestedKeyMatch[1].length);
+                let valueOffset = colonIdx + 1;
+                while (valueOffset < lineText.length && isInlineWhitespace(lineText[valueOffset])) {
+                    valueOffset += 1;
+                }
+                subValueStartOffset = valueOffset;
+            }
+            if (subValueStartOffset >= 0) {
+                let valueEnd = lineContentEnd;
+                while (valueEnd > currentLine.start + subValueStartOffset &&
+                    isInlineWhitespace(currentLine.text[valueEnd - currentLine.start - 1])) {
+                    valueEnd -= 1;
+                }
+                const itemValueRange = {
+                    from: currentLine.start + subValueStartOffset,
+                    to: valueEnd
+                };
+                if (itemValueRange.from < itemValueRange.to && rangeContains(itemValueRange, range)) {
+                    inlineScope = itemValueRange;
+                    ranges.push(itemValueRange);
+                }
+            }
+            const lineRange = { from: currentLine.start, to: currentLine.end };
+            if (rangeContains(lineRange, range)) {
+                if (!inlineScope)
+                    inlineScope = lineRange;
+                ranges.push(lineRange);
+            }
+        }
+        if (property.valueRange && rangeContains(property.valueRange, range)) {
+            if (!inlineScope)
+                inlineScope = property.valueRange;
+            ranges.push(property.valueRange);
+        }
+        if (lineIndex === property.startLine && currentLine && property.endLine > property.startLine) {
+            const startLineRange = { from: currentLine.start, to: currentLine.end };
+            if (rangeContains(startLineRange, range)) {
+                if (!inlineScope)
+                    inlineScope = startLineRange;
+                ranges.push(startLineRange);
+            }
+        }
+        if (!inlineScope && currentLine && rangeContains({ from: currentLine.start, to: currentLine.end }, range)) {
+            inlineScope = { from: currentLine.start, to: currentLine.end };
+        }
+        ranges.push(property.range);
+    }
+    else if (currentLine && lineIndex > 0 && lineIndex < frontmatter.endLine) {
+        const lineRange = { from: currentLine.start, to: currentLine.end };
+        if (rangeContains(lineRange, range)) {
+            inlineScope = lineRange;
+            ranges.push(lineRange);
+        }
+    }
+    else if (currentLine) {
+        const lineRange = { from: currentLine.start, to: currentLine.end };
+        if (rangeContains(lineRange, range)) {
+            inlineScope = lineRange;
+            ranges.push(lineRange);
+        }
+    }
+    if (frontmatter.contentRange && rangeContains(frontmatter.contentRange, range)) {
+        ranges.push(frontmatter.contentRange);
+    }
+    ranges.push(frontmatter.range);
+    return { inlineScope, ranges };
 }
 function createDocumentContext(text) {
     const lines = getLines(text);
@@ -1860,6 +2051,387 @@ function getContainingListRangesForNonItemLine(context, structure, range) {
         }
     }
     return sortRangesInnermostFirst(ranges);
+}
+
+const BLOCKQUOTE_PREFIX$1 = /^ {0,3}>[ \t]?/u;
+const CALLOUT_HEADER = /^\[!([^\s\]\r\n]+)\]([+-])?(?:[ \t]+.*)?$/u;
+function parseBlockquoteLinePrefix(lineText) {
+    const normalized = lineText.endsWith("\r") ? lineText.slice(0, -1) : lineText;
+    let quoteDepth = 0;
+    let prefixLength = 0;
+    let rest = normalized;
+    while (true) {
+        const match = rest.match(BLOCKQUOTE_PREFIX$1);
+        if (!match)
+            break;
+        quoteDepth += 1;
+        prefixLength += match[0].length;
+        rest = rest.slice(match[0].length);
+    }
+    return { quoteDepth, prefixLength, innerText: rest };
+}
+function parseBlockquoteStructure(context) {
+    const { lines, fences, frontmatter } = context;
+    const blocks = [];
+    const lineInfos = new Array(lines.length).fill(null);
+    const stack = [];
+    for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+        if (isLineInsideFence(fences, lineIndex) || isLineInsideFrontmatter(frontmatter, lineIndex)) {
+            stack.length = 0;
+            continue;
+        }
+        const { quoteDepth, prefixLength, innerText } = parseBlockquoteLinePrefix(lines[lineIndex].text);
+        if (quoteDepth === 0) {
+            stack.length = 0;
+            continue;
+        }
+        // Pop any deeper blockquote blocks that ended
+        while (stack.length > 0 && blocks[stack[stack.length - 1]].depth > quoteDepth) {
+            stack.pop();
+        }
+        // Open new blockquote blocks for each increased depth level
+        let currentDepth = stack.length > 0 ? blocks[stack[stack.length - 1]].depth : 0;
+        while (currentDepth < quoteDepth) {
+            currentDepth += 1;
+            const parentBlockIndex = stack.length > 0 ? stack[stack.length - 1] : null;
+            const isCallout = currentDepth === quoteDepth && CALLOUT_HEADER.test(innerText.trimEnd());
+            const blockIndex = blocks.length;
+            blocks.push({
+                index: blockIndex,
+                depth: currentDepth,
+                startLine: lineIndex,
+                endLine: lineIndex,
+                isCallout,
+                parentBlockIndex
+            });
+            stack.push(blockIndex);
+        }
+        // Extend all active enclosing blockquote blocks through this line
+        for (let i = 0; i < stack.length; i += 1) {
+            blocks[stack[i]].endLine = lineIndex;
+        }
+        lineInfos[lineIndex] = {
+            quoteDepth,
+            prefixLength,
+            blockIndex: stack[stack.length - 1]
+        };
+    }
+    return { blocks, lineInfos };
+}
+function getDocumentBlockquoteStructure(context) {
+    if (!context.blockquoteStructure) {
+        context.blockquoteStructure = parseBlockquoteStructure(context);
+    }
+    return context.blockquoteStructure;
+}
+function getBlockquoteLineContentScope(context, structure, lineIndex) {
+    const lineInfo = structure.lineInfos[lineIndex];
+    const line = context.lines[lineIndex];
+    if (!lineInfo || !line)
+        return null;
+    const from = line.start + lineInfo.prefixLength;
+    const to = getLineContentEnd(line);
+    if (from >= to)
+        return null;
+    return { from, to };
+}
+function getBlockquoteBlockRangesForLine(context, structure, lineIndex, range) {
+    const lineInfo = structure.lineInfos[lineIndex];
+    if (!lineInfo)
+        return [];
+    const { lines } = context;
+    const ranges = [];
+    let blockIndex = lineInfo.blockIndex;
+    while (blockIndex !== null) {
+        const block = structure.blocks[blockIndex];
+        if (block.isCallout && block.endLine > block.startLine) {
+            const bodyRange = {
+                from: lines[block.startLine + 1].start,
+                to: lines[block.endLine].end
+            };
+            if (rangeContains(bodyRange, range)) {
+                ranges.push(bodyRange);
+            }
+        }
+        const blockRange = {
+            from: lines[block.startLine].start,
+            to: lines[block.endLine].end
+        };
+        if (rangeContains(blockRange, range)) {
+            ranges.push(blockRange);
+        }
+        blockIndex = block.parentBlockIndex;
+    }
+    return sortRangesInnermostFirst(ranges);
+}
+function getBlockquoteExpansionRanges(context, structure, range) {
+    const { text, lines } = context;
+    const lineIndex = lineNumberAt(text, clamp(range.from, 0, text.length), lines);
+    const lineInfo = structure.lineInfos[lineIndex];
+    const currentLine = lines[lineIndex];
+    if (!lineInfo || !currentLine)
+        return [];
+    const ranges = [];
+    const contentScope = getBlockquoteLineContentScope(context, structure, lineIndex);
+    if (contentScope && rangeContains(contentScope, range)) {
+        ranges.push(contentScope);
+    }
+    const fullLine = { from: currentLine.start, to: currentLine.end };
+    if (rangeContains(fullLine, range)) {
+        ranges.push(fullLine);
+    }
+    ranges.push(...getBlockquoteBlockRangesForLine(context, structure, lineIndex, range));
+    return ranges;
+}
+
+function hasUnescapedPipe$1(lineText) {
+    for (let i = 0; i < lineText.length; i += 1) {
+        if (lineText[i] === "|" && !isEscaped(lineText, i))
+            return true;
+    }
+    return false;
+}
+function getLeadingIndentWidth$1(lineText) {
+    const match = lineText.match(/^[ \t]*/u);
+    return getVisualIndentWidth(match ? match[0] : "");
+}
+function countTableHeaderCells(lineText) {
+    const trimmed = lineText.trim();
+    if (!trimmed)
+        return 0;
+    let pipeCount = 0;
+    let parts = 1;
+    for (let i = 0; i < trimmed.length; i += 1) {
+        if (trimmed[i] === "|" && !isEscaped(trimmed, i)) {
+            pipeCount += 1;
+            parts += 1;
+        }
+    }
+    if (pipeCount === 0)
+        return 0;
+    if (trimmed.startsWith("|"))
+        parts -= 1;
+    if (trimmed.endsWith("|") && !isEscaped(trimmed, trimmed.length - 1))
+        parts -= 1;
+    return Math.max(0, parts);
+}
+function getTableDelimiterColumns(lineText) {
+    const trimmed = lineText.trim();
+    if (!trimmed || !trimmed.includes("-") || !trimmed.includes("|"))
+        return 0;
+    const stripped = trimmed.replace(/^\|/u, "").replace(/\|$/u, "");
+    const cells = stripped.split("|");
+    if (cells.length === 0)
+        return 0;
+    for (const cell of cells) {
+        if (!/^[ \t]*:?-+:?[ \t]*$/u.test(cell))
+            return 0;
+    }
+    return cells.length;
+}
+function parseTableRowCells(text, rowFrom, rowContentEnd) {
+    const pipes = [];
+    for (let pos = rowFrom; pos < rowContentEnd; pos += 1) {
+        if (text[pos] === "|" && !isEscaped(text, pos)) {
+            pipes.push(pos);
+        }
+    }
+    if (pipes.length === 0)
+        return [];
+    // Trim outer inline whitespace on row to see if leading/trailing pipes are outer borders
+    let firstNonWs = rowFrom;
+    while (firstNonWs < rowContentEnd && isInlineWhitespace(text[firstNonWs]))
+        firstNonWs += 1;
+    let lastNonWs = rowContentEnd - 1;
+    while (lastNonWs >= firstNonWs && isInlineWhitespace(text[lastNonWs]))
+        lastNonWs -= 1;
+    const hasLeadingPipe = pipes[0] === firstNonWs;
+    const hasTrailingPipe = pipes[pipes.length - 1] === lastNonWs;
+    const boundaries = [];
+    if (!hasLeadingPipe) {
+        boundaries.push({
+            leftPipe: null,
+            rightPipe: pipes[0],
+            rawFrom: firstNonWs,
+            rawTo: pipes[0]
+        });
+    }
+    for (let i = 0; i + 1 < pipes.length; i += 1) {
+        boundaries.push({
+            leftPipe: pipes[i],
+            rightPipe: pipes[i + 1],
+            rawFrom: pipes[i] + 1,
+            rawTo: pipes[i + 1]
+        });
+    }
+    if (!hasTrailingPipe) {
+        const lastPipe = pipes[pipes.length - 1];
+        boundaries.push({
+            leftPipe: lastPipe,
+            rightPipe: null,
+            rawFrom: lastPipe + 1,
+            rawTo: lastNonWs + 1
+        });
+    }
+    const cells = [];
+    for (const b of boundaries) {
+        let contentFrom = b.rawFrom;
+        let contentTo = b.rawTo;
+        while (contentFrom < contentTo && isInlineWhitespace(text[contentFrom]))
+            contentFrom += 1;
+        while (contentTo > contentFrom && isInlineWhitespace(text[contentTo - 1]))
+            contentTo -= 1;
+        const contentRange = contentFrom < contentTo ? { from: contentFrom, to: contentTo } : null;
+        const withPipesRange = {
+            from: b.leftPipe !== null ? b.leftPipe : b.rawFrom,
+            to: b.rightPipe !== null ? b.rightPipe + 1 : b.rawTo
+        };
+        cells.push({ contentRange, withPipesRange });
+    }
+    return cells;
+}
+function parseTableStructure(context) {
+    const { text, lines, fences, frontmatter } = context;
+    const tables = [];
+    const lineToRow = new Array(lines.length).fill(null);
+    if (!text.includes("|")) {
+        return { tables, lineToRow };
+    }
+    for (let lineIndex = 0; lineIndex + 1 < lines.length; lineIndex += 1) {
+        if (isLineInsideFence(fences, lineIndex) ||
+            isLineInsideFrontmatter(frontmatter, lineIndex) ||
+            isLineInsideFence(fences, lineIndex + 1) ||
+            isLineInsideFrontmatter(frontmatter, lineIndex + 1)) {
+            continue;
+        }
+        const headerQuote = parseBlockquoteLinePrefix(lines[lineIndex].text);
+        if (isBlankLine(headerQuote.innerText) || getLeadingIndentWidth$1(headerQuote.innerText) > 3) {
+            continue;
+        }
+        if (ATX_HEADING_LINE.test(headerQuote.innerText) ||
+            THEMATIC_BREAK_LINE.test(headerQuote.innerText) ||
+            getListInfo(headerQuote.innerText) !== null) {
+            continue;
+        }
+        const headerCols = countTableHeaderCells(headerQuote.innerText);
+        if (headerCols === 0)
+            continue;
+        const delimQuote = parseBlockquoteLinePrefix(lines[lineIndex + 1].text);
+        if (delimQuote.quoteDepth !== headerQuote.quoteDepth ||
+            getLeadingIndentWidth$1(delimQuote.innerText) > 3) {
+            continue;
+        }
+        if (getTableDelimiterColumns(delimQuote.innerText) !== headerCols)
+            continue;
+        const tableIndex = tables.length;
+        const startLine = lineIndex;
+        let endLine = lineIndex + 1;
+        const addRow = (rowLineIndex, prefixLength) => {
+            const line = lines[rowLineIndex];
+            const rowFrom = line.start + prefixLength;
+            const rowContentEnd = getLineContentEnd(line);
+            const cells = parseTableRowCells(text, rowFrom, rowContentEnd);
+            lineToRow[rowLineIndex] = {
+                tableIndex,
+                lineIndex: rowLineIndex,
+                quoteDepth: headerQuote.quoteDepth,
+                prefixLength,
+                cells
+            };
+        };
+        addRow(lineIndex, headerQuote.prefixLength);
+        addRow(lineIndex + 1, delimQuote.prefixLength);
+        let cursor = lineIndex + 2;
+        while (cursor < lines.length) {
+            if (isLineInsideFence(fences, cursor) || isLineInsideFrontmatter(frontmatter, cursor)) {
+                break;
+            }
+            const rowQuote = parseBlockquoteLinePrefix(lines[cursor].text);
+            if (rowQuote.quoteDepth !== headerQuote.quoteDepth ||
+                isBlankLine(rowQuote.innerText) ||
+                ATX_HEADING_LINE.test(rowQuote.innerText) ||
+                THEMATIC_BREAK_LINE.test(rowQuote.innerText) ||
+                getListInfo(rowQuote.innerText) !== null ||
+                !hasUnescapedPipe$1(rowQuote.innerText)) {
+                break;
+            }
+            addRow(cursor, rowQuote.prefixLength);
+            endLine = cursor;
+            cursor += 1;
+        }
+        tables.push({
+            index: tableIndex,
+            startLine,
+            endLine,
+            quoteDepth: headerQuote.quoteDepth
+        });
+        lineIndex = endLine;
+    }
+    return { tables, lineToRow };
+}
+function getDocumentTableStructure(context) {
+    if (!context.tableStructure) {
+        context.tableStructure = parseTableStructure(context);
+    }
+    return context.tableStructure;
+}
+function findContainingTableCell(row, range) {
+    // Prefer a cell whose trimmed contentRange contains `range`, then fall back to withPipesRange
+    for (const cell of row.cells) {
+        if (cell.contentRange && rangeContains(cell.contentRange, range)) {
+            return cell;
+        }
+    }
+    for (const cell of row.cells) {
+        if (rangeContains(cell.withPipesRange, range)) {
+            return cell;
+        }
+    }
+    return null;
+}
+function getTableExpansionRanges(context, structure, range) {
+    const { text, lines } = context;
+    const lineIndex = lineNumberAt(text, clamp(range.from, 0, text.length), lines);
+    const row = structure.lineToRow[lineIndex];
+    if (!row)
+        return null;
+    const table = structure.tables[row.tableIndex];
+    const line = lines[lineIndex];
+    const cell = findContainingTableCell(row, range);
+    const ranges = [];
+    if (cell) {
+        if (cell.contentRange && rangeContains(cell.contentRange, range)) {
+            ranges.push(cell.contentRange);
+        }
+        if (rangeContains(cell.withPipesRange, range)) {
+            ranges.push(cell.withPipesRange);
+        }
+    }
+    const lineContentEnd = getLineContentEnd(line);
+    if (row.quoteDepth > 0) {
+        const rowContentRange = { from: line.start + row.prefixLength, to: lineContentEnd };
+        if (rangeContains(rowContentRange, range)) {
+            ranges.push(rowContentRange);
+        }
+    }
+    const singleCellCoversFullRow = cell !== null &&
+        cell.withPipesRange.from === line.start &&
+        cell.withPipesRange.to === lineContentEnd;
+    const fullRowRange = {
+        from: line.start,
+        to: singleCellCoversFullRow ? lineContentEnd : line.end
+    };
+    if (rangeContains(fullRowRange, range)) {
+        ranges.push(fullRowRange);
+    }
+    const tableRange = {
+        from: lines[table.startLine].start,
+        to: lines[table.endLine].end
+    };
+    if (rangeContains(tableRange, range)) {
+        ranges.push(tableRange);
+    }
+    return { cell, ranges, table };
 }
 
 const ANY_LIST_ITEM_MARKER = /^([ \t]*)(?:([-+*])|(\d{1,9})([.)]))(?:([ \t]+)(.*)|()$)$/u;
@@ -3120,14 +3692,16 @@ function findContainingLatexRanges(context, range) {
     return containing;
 }
 
-function isParagraphBoundaryLine(context, lineIndex, includeObsidianComments = true) {
+function isParagraphBoundaryLine(context, lineIndex, rules) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
         return true;
     return (isBlankLine(context.lines[lineIndex].text) ||
         isLineInsideFence(context.fences, lineIndex) ||
         isLineInsideFrontmatter(context.frontmatter, lineIndex) ||
         headingLevelAt(context, lineIndex) !== null ||
-        (includeObsidianComments && isLineObsidianCommentDelimiter(context, lineIndex)));
+        (rules.pairs && isLineObsidianCommentDelimiter(context, lineIndex)) ||
+        (rules.blockquote && getDocumentBlockquoteStructure(context).lineInfos[lineIndex] !== null) ||
+        (rules.table && getDocumentTableStructure(context).lineToRow[lineIndex] !== null));
 }
 function isStandaloneBlankLine(context, lineIndex) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
@@ -3136,7 +3710,7 @@ function isStandaloneBlankLine(context, lineIndex) {
         !isLineInsideFence(context.fences, lineIndex) &&
         !isLineInsideFrontmatter(context.frontmatter, lineIndex));
 }
-function expandParagraph(context, range, includeObsidianComments = true) {
+function expandParagraph(context, range, rules) {
     const { text, lines } = context;
     if (lines.length === 0)
         return null;
@@ -3155,7 +3729,9 @@ function expandParagraph(context, range, includeObsidianComments = true) {
         if (blank ||
             insideFenceOrFm ||
             headingLevelAt(context, lineIndex) !== null ||
-            (includeObsidianComments && isLineObsidianCommentDelimiter(context, lineIndex))) {
+            (rules.pairs && isLineObsidianCommentDelimiter(context, lineIndex)) ||
+            (rules.blockquote && getDocumentBlockquoteStructure(context).lineInfos[lineIndex] !== null) ||
+            (rules.table && getDocumentTableStructure(context).lineToRow[lineIndex] !== null)) {
             hasBoundary = true;
         }
         if (!allBlank && hasBoundary)
@@ -3175,10 +3751,9 @@ function expandParagraph(context, range, includeObsidianComments = true) {
         return null;
     let first = startLine;
     let last = endLine;
-    while (first > 0 && !isParagraphBoundaryLine(context, first - 1, includeObsidianComments))
+    while (first > 0 && !isParagraphBoundaryLine(context, first - 1, rules))
         first -= 1;
-    while (last + 1 < lines.length &&
-        !isParagraphBoundaryLine(context, last + 1, includeObsidianComments)) {
+    while (last + 1 < lines.length && !isParagraphBoundaryLine(context, last + 1, rules)) {
         last += 1;
     }
     return { from: lines[first].start, to: lines[last].end };
@@ -3190,16 +3765,31 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     const candidates = [];
     const cursor = current.from;
     const fenceContext = rules.code ? findContainingFenceContext(context, current) : null;
-    const latexRanges = rules.latex && !fenceContext ? findContainingLatexRanges(context, current) : [];
+    const frontmatterInfo = !fenceContext && context.frontmatter && rangeContains(context.frontmatter.range, current)
+        ? getFrontmatterExpansionInfo(context, current)
+        : null;
+    const latexRanges = rules.latex && !fenceContext && !frontmatterInfo
+        ? findContainingLatexRanges(context, current)
+        : [];
     const lineIndex = lineNumberAt(text, clamp(current.from, 0, text.length), context.lines);
     const currentLine = context.lines[lineIndex];
-    const listStructure = rules.list && !fenceContext ? getDocumentListStructure(context) : null;
+    const tableStructure = rules.table && !fenceContext && !frontmatterInfo ? getDocumentTableStructure(context) : null;
+    const tableInfo = tableStructure && tableStructure.lineToRow[lineIndex]
+        ? getTableExpansionRanges(context, tableStructure, current)
+        : null;
+    const listStructure = rules.list && !fenceContext && !frontmatterInfo ? getDocumentListStructure(context) : null;
     const listItemIndex = listStructure ? listStructure.lineToItemIndex[lineIndex] : null;
     const listItem = listStructure && listItemIndex !== null ? listStructure.items[listItemIndex] : null;
+    const blockquoteStructure = rules.blockquote && !fenceContext && !frontmatterInfo
+        ? getDocumentBlockquoteStructure(context)
+        : null;
+    const blockquoteLineInfo = blockquoteStructure ? blockquoteStructure.lineInfos[lineIndex] : null;
     const headings = rules.heading ? getDocumentHeadings(context) : [];
     const headingIdx = rules.heading ? findHeadingIndexAtOrBefore(headings, lineIndex) : -1;
     const isOnHeadingLine = headingIdx !== -1 && headings[headingIdx].line === lineIndex;
-    const multilineCommentRanges = rules.pairs && !fenceContext ? findContainingMultilineObsidianCommentRanges(context, current) : [];
+    const multilineCommentRanges = rules.pairs && !fenceContext && !frontmatterInfo
+        ? findContainingMultilineObsidianCommentRanges(context, current)
+        : [];
     const headingRanges = [];
     for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
         headingRanges.push(headings[idx].range);
@@ -3223,24 +3813,66 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             candidates.push(fenceContext.contentRange);
         candidates.push(fenceContext.range);
     }
+    else if (frontmatterInfo) {
+        if (current.from !== current.to &&
+            frontmatterInfo.inlineScope &&
+            rangeContains(frontmatterInfo.inlineScope, current)) {
+            if (rules.pairs) {
+                candidates.push(...addSurroundingPairRanges(text, current, true, frontmatterInfo.inlineScope, false, false));
+            }
+            candidates.push(expandWordRun(text, current, context.lineGraphemes));
+        }
+        candidates.push(...frontmatterInfo.ranges);
+    }
     else if (latexRanges.length > 0) {
         const latexScope = latexRanges[latexRanges.length - 1];
         candidates.push(...sortRangesInnermostFirst([
             ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
             ...latexRanges
         ]));
+        const tableRanges = tableInfo && tableInfo.ranges.some((range) => rangeContains(range, current))
+            ? tableInfo.ranges
+            : [];
         const listRanges = listStructure && listItem
             ? getListExpansionRanges(context, listStructure, current, rules)
             : [];
+        const quoteRanges = blockquoteStructure && blockquoteLineInfo
+            ? getBlockquoteExpansionRanges(context, blockquoteStructure, current)
+            : [];
+        const containerRanges = [];
+        if (tableRanges.length > 0)
+            containerRanges.push(...tableRanges);
         if (listRanges.some((range) => rangeContains(range, current))) {
-            candidates.push(...(multilineCommentRanges.length > 0
-                ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
-                : listRanges));
+            containerRanges.push(...listRanges);
+        }
+        if (quoteRanges.some((range) => rangeContains(range, current))) {
+            containerRanges.push(...quoteRanges);
+        }
+        if (containerRanges.length > 0) {
+            candidates.push(...sortRangesInnermostFirst([...containerRanges, ...multilineCommentRanges]));
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
-            candidates.push(expandParagraph(context, current, rules.pairs));
+            candidates.push(expandParagraph(context, current, rules));
         }
+    }
+    else if (tableInfo && tableInfo.ranges.some((range) => rangeContains(range, current))) {
+        if (current.from !== current.to &&
+            tableInfo.cell?.contentRange &&
+            rangeContains(tableInfo.cell.contentRange, current)) {
+            if (rules.pairs) {
+                candidates.push(...addSurroundingPairRanges(text, current, true, tableInfo.cell.contentRange, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+            }
+            candidates.push(expandWordRun(text, current, context.lineGraphemes));
+        }
+        const tableBlockCandidates = [...tableInfo.ranges, ...multilineCommentRanges];
+        if (blockquoteStructure && tableInfo.table.quoteDepth > 0) {
+            tableBlockCandidates.push(...getBlockquoteBlockRangesForLine(context, blockquoteStructure, lineIndex, current));
+        }
+        if (listStructure && listItem) {
+            tableBlockCandidates.push(...getListExpansionRanges(context, listStructure, current, rules).filter((r) => rangeContains(r, current)));
+        }
+        candidates.push(...sortRangesInnermostFirst(tableBlockCandidates));
     }
     else if (listStructure && listItem && currentLine) {
         const listRanges = getListExpansionRanges(context, listStructure, current, rules);
@@ -3260,8 +3892,12 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));
                 }
             }
-            candidates.push(...(multilineCommentRanges.length > 0
-                ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+            const combinedListRanges = [...listRanges, ...multilineCommentRanges];
+            if (blockquoteStructure && blockquoteLineInfo) {
+                combinedListRanges.push(...getBlockquoteExpansionRanges(context, blockquoteStructure, current));
+            }
+            candidates.push(...(combinedListRanges.length > listRanges.length
+                ? sortRangesInnermostFirst(combinedListRanges)
                 : listRanges));
         }
         else {
@@ -3273,7 +3909,41 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             }
             if (rules.line) {
                 candidates.push(getCodeLineRange(text, current));
-                candidates.push(expandParagraph(context, current, rules.pairs));
+                candidates.push(expandParagraph(context, current, rules));
+            }
+        }
+    }
+    else if (blockquoteStructure && blockquoteLineInfo && currentLine) {
+        const blockquoteRanges = getBlockquoteExpansionRanges(context, blockquoteStructure, current);
+        if (blockquoteRanges.some((range) => rangeContains(range, current))) {
+            if (current.from !== current.to) {
+                const block = blockquoteStructure.blocks[blockquoteLineInfo.blockIndex];
+                const quoteBlockScope = {
+                    from: context.lines[block.startLine].start,
+                    to: context.lines[block.endLine].end
+                };
+                const lineContentScope = getBlockquoteLineContentScope(context, blockquoteStructure, lineIndex);
+                if (rules.pairs) {
+                    candidates.push(...addSurroundingPairRanges(text, current, true, quoteBlockScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+                }
+                if (lineContentScope && rangeContains(lineContentScope, current)) {
+                    candidates.push(expandWordRun(text, current, context.lineGraphemes));
+                }
+            }
+            candidates.push(...(multilineCommentRanges.length > 0
+                ? sortRangesInnermostFirst([...blockquoteRanges, ...multilineCommentRanges])
+                : blockquoteRanges));
+        }
+        else {
+            if (rules.pairs && current.from !== current.to) {
+                const containingSpan = getDocumentInlineCodeSpans(context).find((span) => rangeContains(span, current));
+                if (containingSpan) {
+                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan]));
+                }
+            }
+            if (rules.line) {
+                candidates.push(getCodeLineRange(text, current));
+                candidates.push(expandParagraph(context, current, rules));
             }
         }
     }
@@ -3290,11 +3960,11 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
-            candidates.push(expandParagraph(context, current, rules.pairs));
+            candidates.push(expandParagraph(context, current, rules));
         }
     }
     else {
-        const paragraphRange = expandParagraph(context, current, rules.pairs);
+        const paragraphRange = expandParagraph(context, current, rules);
         const endOffset = current.to > current.from ? current.to - 1 : current.from;
         const isSingleLine = lineNumberAt(text, endOffset, context.lines) === lineIndex;
         if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
@@ -3539,9 +4209,11 @@ const en = {
     rules: {
         whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
         punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
-        pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, wikilinks, and Markdown inline formatting." },
+        pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, links, embeds, comments, tags, and Markdown inline formatting." },
         line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
         list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
+        blockquote: { name: "Blockquotes and callouts", description: "Expand through blockquote line content, callout body, and nested blockquote blocks." },
+        table: { name: "Tables", description: "Within a Markdown table, expand through cell content, cell with pipes, table row, and full table." },
         code: { name: "Code blocks", description: "Use IDE-style expansion inside fenced code blocks, including the whole code block." },
         latex: { name: "LaTeX", description: "Recognize inline math, \\(...\\), \\[...\\], and $...$." },
         heading: { name: "Heading hierarchy", description: "Expand the current heading, then the content under that heading." }
@@ -3567,9 +4239,11 @@ const zhCn = {
     rules: {
         whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
         punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
-        pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、双链及 Markdown 行内格式。" },
+        pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、链接、双链嵌入、注释、嵌套标签及 Markdown 行内格式。" },
         line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
         list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
+        blockquote: { name: "引用块与 Callout", description: "在引用块与 Obsidian Callout 中依次扩选行内容、Callout 正文及嵌套引用块。" },
+        table: { name: "表格", description: "在 Markdown 表格中依次扩选单元格内容、含竖线单元格、表格行与完整表格。" },
         code: { name: "代码段", description: "在 fenced code block 内按 IDE 风格扩选，并支持整个代码段。" },
         latex: { name: "LaTeX", description: "识别行级数学环境、\\(...\\)、\\[...\\] 和 $...$。" },
         heading: { name: "标题层级", description: "在标题中扩选当前标题，再扩选到该标题的内容区域。" }
@@ -3595,9 +4269,11 @@ const zhTw = {
     rules: {
         whitespace: { name: "空白字元", description: "將連續空格、換行與定位字元作為擴大選取邊界。" },
         punctuation: { name: "標點與符號", description: "將相鄰標點與符號作為中間擴大選取邊界。" },
-        pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、雙向連結與 Markdown 行內格式。" },
+        pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、連結、雙向連結嵌入、註解、巢狀標籤與 Markdown 行內格式。" },
         line: { name: "段落與整行", description: "先擴大選取到目前這一行，再擴大到連續段落。" },
         list: { name: "清單層級", description: "在清單中依序擴大選取清單項目內容與目前清單區塊。" },
+        blockquote: { name: "引用區塊與 Callout", description: "在引用區塊與 Obsidian Callout 中依序擴大選取行內容、Callout 正文與巢狀引用區塊。" },
+        table: { name: "表格", description: "在 Markdown 表格中依序擴大選取儲存格內容、含直線儲存格、表格列與完整表格。" },
         code: { name: "程式碼區塊", description: "在圍欄程式碼區塊內依 IDE 風格擴大選取，並支援整個程式碼區塊。" },
         latex: { name: "LaTeX", description: "辨識行內數學公式、\\(...\\)、\\[...\\] 與 $...$。" },
         heading: { name: "標題層級", description: "在標題中先選取目前標題，再擴大到該標題的內容區域。" }
