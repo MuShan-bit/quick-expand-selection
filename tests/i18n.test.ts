@@ -104,9 +104,11 @@ test("provides complete locale strings for English, Simplified Chinese, and Trad
   assertCompleteLocale(getLocaleStringsForLanguage("zh-TW"));
 });
 
-test("defines non-empty localized names and descriptions for all selection rules including pairs, blockquote, and table", () => {
+test("defines non-empty localized names and descriptions for all selection rules including pairs, subword, sentence, blockquote, and table", () => {
   const ruleKeys = Object.keys(getDefaultSelectionRules()) as Array<keyof SelectionRules>;
   assert.ok(ruleKeys.includes("pairs"));
+  assert.ok(ruleKeys.includes("subword"));
+  assert.ok(ruleKeys.includes("sentence"));
   assert.ok(ruleKeys.includes("blockquote"));
   assert.ok(ruleKeys.includes("table"));
 

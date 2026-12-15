@@ -53,6 +53,24 @@ import {
   isLineObsidianCommentDelimiter
 } from "./pairs";
 import { findContainingLatexRanges } from "./latex";
+import { findContainingSentenceRanges } from "./sentence";
+
+function clampCandidateToScope(
+  candidate: TextRange | null,
+  scope: TextRange | null,
+  current: TextRange
+): TextRange | null {
+  if (!candidate || !scope || !rangeContains(scope, current)) return candidate;
+  if (rangeContains(scope, candidate)) return candidate;
+  const from = Math.max(candidate.from, scope.from);
+  const to = Math.min(candidate.to, scope.to);
+  if (from >= to) return null;
+  const clamped = { from, to };
+  if (!rangeContains(clamped, current) || (clamped.from === current.from && clamped.to === current.to)) {
+    return null;
+  }
+  return clamped;
+}
 
 function isParagraphBoundaryLine(
   context: DocumentContext,
@@ -182,10 +200,18 @@ export function expandSelection(
     headingRanges.push(headings[idx].range);
   }
 
-  if (current.from === current.to) candidates.push(expandWord(text, cursor, context.lineGraphemes));
+  if (current.from === current.to) {
+    candidates.push(expandWord(text, cursor, context.lineGraphemes, rules.subword));
+  }
 
   if (fenceContext) {
     const codeScope = fenceContext.contentRange ?? fenceContext.range;
+    if (rules.subword && current.from !== current.to) {
+      const wordRun = expandWordRun(text, current, context.lineGraphemes);
+      if (wordRun && rangeContains(codeScope, wordRun)) {
+        candidates.push(wordRun);
+      }
+    }
     const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
     const codeLine = getCodeLineRange(text, current);
     const inlinePairs = codeLine
@@ -205,6 +231,12 @@ export function expandSelection(
       frontmatterInfo.inlineScope &&
       rangeContains(frontmatterInfo.inlineScope, current)
     ) {
+      if (rules.subword) {
+        const wordRun = expandWordRun(text, current, context.lineGraphemes);
+        if (wordRun && rangeContains(frontmatterInfo.inlineScope, wordRun)) {
+          candidates.push(wordRun);
+        }
+      }
       if (rules.pairs) {
         candidates.push(
           ...addSurroundingPairRanges(text, current, true, frontmatterInfo.inlineScope, false, false)
@@ -215,6 +247,12 @@ export function expandSelection(
     candidates.push(...frontmatterInfo.ranges);
   } else if (latexRanges.length > 0) {
     const latexScope = latexRanges[latexRanges.length - 1];
+    if (rules.subword && current.from !== current.to) {
+      const wordRun = expandWordRun(text, current, context.lineGraphemes);
+      if (wordRun && rangeContains(latexScope, wordRun)) {
+        candidates.push(wordRun);
+      }
+    }
     candidates.push(
       ...sortRangesInnermostFirst([
         ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
@@ -255,19 +293,30 @@ export function expandSelection(
       tableInfo.cell?.contentRange &&
       rangeContains(tableInfo.cell.contentRange, current)
     ) {
-      if (rules.pairs) {
-        candidates.push(
-          ...addSurroundingPairRanges(
+      const cellScope = tableInfo.cell.contentRange;
+      if (rules.subword) {
+        const wordRun = expandWordRun(text, current, context.lineGraphemes);
+        if (wordRun && rangeContains(cellScope, wordRun)) {
+          candidates.push(wordRun);
+        }
+      }
+      const cellPairs = rules.pairs
+        ? addSurroundingPairRanges(
             text,
             current,
             true,
-            tableInfo.cell.contentRange,
+            cellScope,
             false,
             true,
             getDocumentInlineCodeSpans(context),
             getDocumentObsidianComments(context)
           )
-        );
+        : [];
+      const cellSentences = rules.sentence
+        ? findContainingSentenceRanges(context, current, cellScope)
+        : [];
+      if (cellPairs.length > 0 || cellSentences.length > 0) {
+        candidates.push(...sortRangesInnermostFirst([...cellPairs, ...cellSentences]));
       }
       candidates.push(expandWordRun(text, current, context.lineGraphemes));
     }
@@ -297,9 +346,14 @@ export function expandSelection(
           to: itemEndLine.end
         };
         if (rangeContains(itemContentScope, current)) {
-          if (rules.pairs) {
-            candidates.push(
-              ...addSurroundingPairRanges(
+          if (rules.subword) {
+            const wordRun = expandWordRun(text, current, context.lineGraphemes);
+            if (wordRun && rangeContains(itemContentScope, wordRun)) {
+              candidates.push(wordRun);
+            }
+          }
+          const itemPairs = rules.pairs
+            ? addSurroundingPairRanges(
                 text,
                 current,
                 true,
@@ -309,7 +363,12 @@ export function expandSelection(
                 getDocumentInlineCodeSpans(context),
                 getDocumentObsidianComments(context)
               )
-            );
+            : [];
+          const itemSentences = rules.sentence
+            ? findContainingSentenceRanges(context, current, itemContentScope)
+            : [];
+          if (itemPairs.length > 0 || itemSentences.length > 0) {
+            candidates.push(...sortRangesInnermostFirst([...itemPairs, ...itemSentences]));
           }
           candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
@@ -358,6 +417,12 @@ export function expandSelection(
           blockquoteStructure,
           lineIndex
         );
+        if (rules.subword && lineContentScope && rangeContains(lineContentScope, current)) {
+          const wordRun = expandWordRun(text, current, context.lineGraphemes);
+          if (wordRun && rangeContains(lineContentScope, wordRun)) {
+            candidates.push(wordRun);
+          }
+        }
         const quotePairScope = getBlockquoteParagraphScope(
           context,
           blockquoteStructure,
@@ -371,19 +436,25 @@ export function expandSelection(
                 blockquoteStructure.lineInfos[idx]?.prefixLength ?? 0
               ))
         );
-        if (rules.pairs && quotePairScope && rangeContains(quotePairScope, current)) {
-          candidates.push(
-            ...addSurroundingPairRanges(
-              text,
-              current,
-              true,
-              quotePairScope,
-              true,
-              true,
-              getDocumentInlineCodeSpans(context),
-              getDocumentObsidianComments(context)
-            )
-          );
+        const quotePairs =
+          rules.pairs && quotePairScope && rangeContains(quotePairScope, current)
+            ? addSurroundingPairRanges(
+                text,
+                current,
+                true,
+                quotePairScope,
+                true,
+                true,
+                getDocumentInlineCodeSpans(context),
+                getDocumentObsidianComments(context)
+              )
+            : [];
+        const quoteSentences =
+          rules.sentence && quotePairScope && rangeContains(quotePairScope, current)
+            ? findContainingSentenceRanges(context, current, quotePairScope)
+            : [];
+        if (quotePairs.length > 0 || quoteSentences.length > 0) {
+          candidates.push(...sortRangesInnermostFirst([...quotePairs, ...quoteSentences]));
         }
         if (lineContentScope && rangeContains(lineContentScope, current)) {
           candidates.push(expandWordRun(text, current, context.lineGraphemes));
@@ -422,9 +493,14 @@ export function expandSelection(
     const headingLineScope = { from: currentLine.start, to: currentLine.end };
     if (rangeContains(headingLineScope, current)) {
       if (current.from !== current.to) {
-        if (rules.pairs) {
-          candidates.push(
-            ...addSurroundingPairRanges(
+        if (rules.subword) {
+          const wordRun = expandWordRun(text, current, context.lineGraphemes);
+          if (wordRun && rangeContains(headingLineScope, wordRun)) {
+            candidates.push(wordRun);
+          }
+        }
+        const headingPairs = rules.pairs
+          ? addSurroundingPairRanges(
               text,
               current,
               true,
@@ -434,7 +510,20 @@ export function expandSelection(
               getDocumentInlineCodeSpans(context),
               getDocumentObsidianComments(context)
             )
-          );
+          : [];
+        let headingSentences: TextRange[] = [];
+        if (rules.sentence) {
+          const prefixMatch = currentLine.text.match(/^ {0,3}#{1,6}[ \t]+/u);
+          const headingTextScope: TextRange = {
+            from: currentLine.start + (prefixMatch ? prefixMatch[0].length : 0),
+            to: currentLine.end
+          };
+          if (rangeContains(headingTextScope, current)) {
+            headingSentences = findContainingSentenceRanges(context, current, headingTextScope);
+          }
+        }
+        if (headingPairs.length > 0 || headingSentences.length > 0) {
+          candidates.push(...sortRangesInnermostFirst([...headingPairs, ...headingSentences]));
         }
         candidates.push(expandWordRun(text, current, context.lineGraphemes));
       }
@@ -447,13 +536,20 @@ export function expandSelection(
     const paragraphRange = expandParagraph(context, current, rules);
     const endOffset = current.to > current.from ? current.to - 1 : current.from;
     const isSingleLine = lineNumberAt(text, endOffset, context.lines) === lineIndex;
+    const codeLineRange = rules.line ? getCodeLineRange(text, current) : null;
+    const multilineSentenceCandidates: TextRange[] = [];
     if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
       const paragraphScope =
         paragraphRange ??
         (currentLine ? { from: currentLine.start, to: currentLine.end } : { from: 0, to: text.length });
-      if (rules.pairs) {
-        candidates.push(
-          ...addSurroundingPairRanges(
+      if (rules.subword) {
+        const wordRun = expandWordRun(text, current, context.lineGraphemes);
+        if (wordRun && rangeContains(paragraphScope, wordRun)) {
+          candidates.push(wordRun);
+        }
+      }
+      const pairRanges = rules.pairs
+        ? addSurroundingPairRanges(
             text,
             current,
             true,
@@ -463,17 +559,63 @@ export function expandSelection(
             getDocumentInlineCodeSpans(context),
             getDocumentObsidianComments(context)
           )
-        );
+        : [];
+      const sentenceRanges = rules.sentence
+        ? findContainingSentenceRanges(context, current, paragraphScope)
+        : [];
+      const innermostSentence = sentenceRanges.length > 0 ? sentenceRanges[0] : null;
+      const pairsInsideSentence = innermostSentence
+        ? pairRanges.filter((pair) => rangeContains(innermostSentence, pair))
+        : pairRanges;
+      const outerPairsAndSentences = innermostSentence
+        ? sortRangesInnermostFirst([
+            ...pairRanges.filter((pair) => !rangeContains(innermostSentence, pair)),
+            ...sentenceRanges
+          ])
+        : [];
+
+      candidates.push(...pairsInsideSentence);
+      candidates.push(
+        clampCandidateToScope(
+          expandAdjacentBoundaries(text, current, rules, context.lineGraphemes),
+          innermostSentence,
+          current
+        )
+      );
+      candidates.push(
+        clampCandidateToScope(
+          expandBoundaryRun(text, current, rules, context.lineGraphemes),
+          innermostSentence,
+          current
+        )
+      );
+      candidates.push(
+        clampCandidateToScope(
+          expandWordRun(text, current, context.lineGraphemes),
+          innermostSentence,
+          current
+        )
+      );
+      candidates.push(
+        clampCandidateToScope(
+          expandToken(text, current, rules, context.lineGraphemes),
+          innermostSentence,
+          current
+        )
+      );
+
+      for (const item of outerPairsAndSentences) {
+        if (!codeLineRange || rangeContains(codeLineRange, item)) {
+          candidates.push(item);
+        } else {
+          multilineSentenceCandidates.push(item);
+        }
       }
-      candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
-      candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
-      candidates.push(expandWordRun(text, current, context.lineGraphemes));
-      candidates.push(expandToken(text, current, rules, context.lineGraphemes));
     }
-    if (rules.line) {
-      candidates.push(getCodeLineRange(text, current));
+    if (codeLineRange) {
+      candidates.push(codeLineRange);
     }
-    const blockCandidates: TextRange[] = [];
+    const blockCandidates: TextRange[] = [...multilineSentenceCandidates];
     if (rules.line && paragraphRange) {
       blockCandidates.push(paragraphRange);
     }

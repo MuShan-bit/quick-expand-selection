@@ -6,6 +6,8 @@ const DEFAULT_RULES = {
     whitespace: true,
     punctuation: true,
     pairs: true,
+    subword: false,
+    sentence: false,
     line: true,
     list: true,
     blockquote: true,
@@ -1338,6 +1340,9 @@ const PUNCTUATION = /[\p{P}\p{S}]/u;
 const WORD_START = /^[\p{L}\p{M}\p{N}_]/u;
 const EMOJI_MARK = /[\uFE0F\u20E3]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const UPPERCASE_LETTER = /^\p{Lu}/u;
+const LOWERCASE_LETTER = /^\p{Ll}/u;
+const DIGIT_CHAR = /^\p{N}/u;
 const wordSegmenter = (() => {
     const intlWithSegmenter = Intl;
     return typeof intlWithSegmenter.Segmenter === "function"
@@ -1569,7 +1574,70 @@ function isAllowedBoundaryCharacter(character, rules) {
         return rules.whitespace;
     return false;
 }
-function expandWord(text, offset, lineGraphemes) {
+function classifySubwordGrapheme(segment) {
+    if (segment === "_")
+        return "underscore";
+    if (UPPERCASE_LETTER.test(segment))
+        return "upper";
+    if (LOWERCASE_LETTER.test(segment))
+        return "lower";
+    if (DIGIT_CHAR.test(segment))
+        return "digit";
+    if (CJK.test(segment))
+        return "cjk";
+    return "other";
+}
+function isSubwordBoundary(kinds, index) {
+    if (index <= 0 || index >= kinds.length)
+        return false;
+    const prev = kinds[index - 1];
+    const curr = kinds[index];
+    const next = index + 1 < kinds.length ? kinds[index + 1] : null;
+    if (curr === "underscore")
+        return prev !== "underscore";
+    if (prev === "underscore")
+        return true;
+    if (curr === "digit")
+        return prev !== "digit";
+    if (prev === "digit")
+        return true;
+    if (curr === "cjk")
+        return prev !== "cjk";
+    if (prev === "cjk")
+        return true;
+    if (curr === "upper") {
+        if (prev === "lower" || prev === "other")
+            return true;
+        if (prev === "upper" && next === "lower")
+            return true;
+    }
+    return false;
+}
+function findSubwordRangeInGraphemes(graphemes, fromIndex, toIndex, cursorIndex) {
+    const count = toIndex - fromIndex + 1;
+    if (count <= 1)
+        return null;
+    const kinds = new Array(count);
+    for (let i = 0; i < count; i += 1) {
+        kinds[i] = classifySubwordGrapheme(graphemes[fromIndex + i].segment);
+    }
+    const relCursor = cursorIndex - fromIndex;
+    let segStart = relCursor;
+    while (segStart > 0 && !isSubwordBoundary(kinds, segStart)) {
+        segStart -= 1;
+    }
+    let segEnd = relCursor;
+    while (segEnd + 1 < count && !isSubwordBoundary(kinds, segEnd + 1)) {
+        segEnd += 1;
+    }
+    if (segStart === 0 && segEnd === count - 1)
+        return null;
+    return {
+        from: graphemes[fromIndex + segStart].from,
+        to: graphemes[fromIndex + segEnd].to
+    };
+}
+function expandWord(text, offset, lineGraphemes, subword = false) {
     if (text.length === 0 || offset < 0)
         return null;
     const clampedOffset = offset >= text.length ? text.length - 1 : offset;
@@ -1622,6 +1690,26 @@ function expandWord(text, offset, lineGraphemes) {
         }
         const from = win.graphemes[fromIndex].from;
         const to = win.graphemes[toIndex].to;
+        if (subword) {
+            const subRange = findSubwordRangeInGraphemes(win.graphemes, fromIndex, toIndex, index);
+            if (subRange) {
+                const subRun = text.slice(subRange.from, subRange.to);
+                if (wordSegmenter && CJK.test(subRun)) {
+                    const relativeOffset = current.from - subRange.from;
+                    for (const segment of wordSegmenter.segment(subRun)) {
+                        const segStart = segment.index;
+                        const segEnd = segStart + segment.segment.length;
+                        if (relativeOffset >= segStart && relativeOffset < segEnd) {
+                            if (segEnd - segStart < subRun.length) {
+                                return { from: subRange.from + segStart, to: subRange.from + segEnd };
+                            }
+                            break;
+                        }
+                    }
+                }
+                return subRange;
+            }
+        }
         const run = text.slice(from, to);
         if (wordSegmenter && CJK.test(run)) {
             const relativeOffset = current.from - from;
@@ -3800,6 +3888,441 @@ function findContainingLatexRanges(context, range) {
     return containing;
 }
 
+function getSentenceSegmenter() {
+    const intlWithSegmenter = Intl;
+    if (typeof intlWithSegmenter.Segmenter !== "function")
+        return null;
+    return new intlWithSegmenter.Segmenter(undefined, { granularity: "sentence" });
+}
+const KNOWN_ABBREVIATION_END = /(?:^|[\s([{"'“‘（【「『《])(?:e\.g|i\.e|etc|vs|mr|mrs|ms|dr|prof|sr|jr|st|no|fig|vol|al|inc|ltd|corp|dept|est|approx|misc|p|pp|u\.s|u\.k|a\.m|p\.m)\.$/iu;
+const SINGLE_INITIAL_END = /(?:^|[\s([{"'“‘（【「『《])[\p{Lu}]\.$/u;
+const CLOSING_TRAILERS = new Set([
+    '"',
+    "'",
+    "”",
+    "’",
+    ")",
+    "）",
+    "]",
+    "】",
+    "}",
+    "》",
+    "」",
+    "』"
+]);
+const INLINE_MARKERS = ["***", "___", "**", "__", "~~", "==", "*", "~"];
+const TERMINAL_PUNCTUATION_END = /(?:[.!?。！？；…]["'”’)\]）】}》」』*~_]*)$/u;
+const URL_PATTERN = /https?:\/\/[^\s<>()]+/gu;
+const MD_LINK_DEST_PATTERN = /\]\(([^)\r\n]+)\)/gu;
+const DOTTED_NUMBER_OR_VERSION_PATTERN = /\b[vV]?\d+(?:\.\d+)+\b/gu;
+const DOTTED_IDENTIFIER_PATTERN = /\b[\p{L}_][\p{L}\p{N}_]*(?:\.[\p{L}\p{N}_]+)+\b/gu;
+const PAIR_OPEN_TO_CLOSE = {
+    "(": ")",
+    "[": "]",
+    "{": "}",
+    "（": "）",
+    "【": "】",
+    "「": "」",
+    "『": "』",
+    "《": "》",
+    "“": "”",
+    "‘": "’"
+};
+const PAIR_CLOSERS = new Set(Object.values(PAIR_OPEN_TO_CLOSE));
+function collectProtectedSpans(context, scope, scopeText) {
+    const spans = [];
+    const pushGlobal = (from, to) => {
+        if (to <= scope.from || from >= scope.to)
+            return;
+        spans.push({
+            from: Math.max(0, from - scope.from),
+            to: Math.min(scopeText.length, to - scope.from)
+        });
+    };
+    for (const span of getDocumentInlineCodeSpans(context)) {
+        pushGlobal(span.from, span.to);
+    }
+    for (const comment of getDocumentObsidianComments(context)) {
+        pushGlobal(comment.from, comment.to);
+    }
+    for (const latex of getDocumentLatexRanges(context)) {
+        pushGlobal(latex.from, latex.to);
+    }
+    for (const pattern of [
+        URL_PATTERN,
+        MD_LINK_DEST_PATTERN,
+        DOTTED_NUMBER_OR_VERSION_PATTERN,
+        DOTTED_IDENTIFIER_PATTERN
+    ]) {
+        pattern.lastIndex = 0;
+        let match;
+        while ((match = pattern.exec(scopeText)) !== null) {
+            if (match[0].length > 0) {
+                spans.push({ from: match.index, to: match.index + match[0].length });
+            }
+        }
+    }
+    if (spans.length <= 1)
+        return spans;
+    spans.sort((a, b) => a.from - b.from || a.to - b.to);
+    const merged = [spans[0]];
+    for (let i = 1; i < spans.length; i += 1) {
+        const prev = merged[merged.length - 1];
+        const next = spans[i];
+        if (next.from <= prev.to) {
+            prev.to = Math.max(prev.to, next.to);
+        }
+        else {
+            merged.push(next);
+        }
+    }
+    return merged;
+}
+function isInsideProtectedSpan(spans, pos) {
+    for (let i = 0; i < spans.length; i += 1) {
+        const span = spans[i];
+        if (pos < span.from)
+            return false;
+        if (pos > span.from && pos < span.to)
+            return true;
+    }
+    return false;
+}
+function collectFallbackSplits(scopeText) {
+    const splits = [];
+    const len = scopeText.length;
+    for (let i = 0; i < len; i += 1) {
+        const ch = scopeText[i];
+        if (ch === "\n") {
+            splits.push(i + 1);
+            continue;
+        }
+        const isCjkTerm = ch === "。" || ch === "！" || ch === "？" || ch === "；" || ch === "…";
+        const isAsciiTerm = ch === "." || ch === "!" || ch === "?";
+        if (!isCjkTerm && !isAsciiTerm)
+            continue;
+        // Consume repeated terminal punctuation (e.g. "...", "?!", "！！")
+        let end = i + 1;
+        while (end < len &&
+            (scopeText[end] === "." ||
+                scopeText[end] === "!" ||
+                scopeText[end] === "?" ||
+                scopeText[end] === "。" ||
+                scopeText[end] === "！" ||
+                scopeText[end] === "？" ||
+                scopeText[end] === "…")) {
+            end += 1;
+        }
+        // Consume immediately following closing quotes/brackets
+        while (end < len && CLOSING_TRAILERS.has(scopeText[end])) {
+            end += 1;
+        }
+        if (isAsciiTerm) {
+            // ASCII terminal punctuation must be followed by whitespace, newline, CJK, or EOF
+            if (end < len && !isWhitespace(scopeText[end]) && !isCjkChar(scopeText[end])) {
+                i = end - 1;
+                continue;
+            }
+        }
+        // Consume trailing inline whitespace so split boundary matches Intl.Segmenter style
+        while (end < len && isInlineWhitespace(scopeText[end])) {
+            end += 1;
+        }
+        splits.push(end);
+        i = end - 1;
+    }
+    return splits;
+}
+function isCjkChar(ch) {
+    return /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(ch);
+}
+function collectRawSplits(scopeText) {
+    const splitSet = new Set();
+    const segmenter = getSentenceSegmenter();
+    if (segmenter) {
+        for (const seg of segmenter.segment(scopeText)) {
+            const end = seg.index + seg.segment.length;
+            if (end > 0 && end < scopeText.length) {
+                splitSet.add(end);
+            }
+        }
+    }
+    else {
+        for (const pos of collectFallbackSplits(scopeText)) {
+            if (pos > 0 && pos < scopeText.length) {
+                splitSet.add(pos);
+            }
+        }
+    }
+    // Always add Chinese fullwidth semicolon `；` boundaries (Intl.Segmenter does not break on `；`)
+    for (let i = 0; i < scopeText.length; i += 1) {
+        if (scopeText[i] !== "；")
+            continue;
+        let end = i + 1;
+        while (end < scopeText.length && CLOSING_TRAILERS.has(scopeText[end])) {
+            end += 1;
+        }
+        while (end < scopeText.length && isInlineWhitespace(scopeText[end])) {
+            end += 1;
+        }
+        if (end > 0 && end < scopeText.length) {
+            splitSet.add(end);
+        }
+    }
+    return [...splitSet].sort((a, b) => a - b);
+}
+function countMarkerOccurrences(text, marker) {
+    let count = 0;
+    let pos = 0;
+    while (pos < text.length) {
+        const idx = text.indexOf(marker, pos);
+        if (idx === -1)
+            break;
+        count += 1;
+        pos = idx + marker.length;
+    }
+    return count;
+}
+function hasUnbalancedPairs(scopeText, segmentStart, splitPos, protectedSpans) {
+    const stack = [];
+    let inDoubleQuote = false;
+    for (let i = segmentStart; i < splitPos; i += 1) {
+        if (isInsideProtectedSpan(protectedSpans, i))
+            continue;
+        const ch = scopeText[i];
+        if (ch === '"') {
+            inDoubleQuote = !inDoubleQuote;
+            continue;
+        }
+        if (PAIR_OPEN_TO_CLOSE[ch]) {
+            stack.push(PAIR_OPEN_TO_CLOSE[ch]);
+        }
+        else if (PAIR_CLOSERS.has(ch) && stack.length > 0 && stack[stack.length - 1] === ch) {
+            stack.pop();
+        }
+    }
+    if (stack.length === 0 && !inDoubleQuote)
+        return false;
+    // Only treat as unbalanced if a matching closer actually appears later in scopeText
+    const rest = scopeText.slice(splitPos);
+    if (inDoubleQuote && rest.includes('"'))
+        return true;
+    for (let i = stack.length - 1; i >= 0; i -= 1) {
+        if (rest.includes(stack[i]))
+            return true;
+    }
+    return false;
+}
+function splitScopeIntoSentences(scopeText, protectedSpans) {
+    if (scopeText.length === 0)
+        return [];
+    const rawSplits = collectRawSplits(scopeText);
+    const sentences = [];
+    let segStart = 0;
+    for (let idx = 0; idx < rawSplits.length; idx += 1) {
+        let splitPos = rawSplits[idx];
+        if (splitPos <= segStart || splitPos >= scopeText.length)
+            continue;
+        // 1. Never split inside inline code, comments, LaTeX, URLs, versions, or dotted identifiers
+        if (isInsideProtectedSpan(protectedSpans, splitPos))
+            continue;
+        // 2. Pull any immediately following Markdown inline closing markers (e.g. `**bold.** Next.`)
+        //    or closing quote/bracket trailers attached without whitespace onto the current sentence
+        let pulled = true;
+        while (pulled && splitPos < scopeText.length) {
+            pulled = false;
+            for (const marker of INLINE_MARKERS) {
+                if (scopeText.startsWith(marker, splitPos)) {
+                    const beforeText = scopeText.slice(segStart, splitPos);
+                    if (countMarkerOccurrences(beforeText, marker) % 2 === 1) {
+                        splitPos += marker.length;
+                        while (splitPos < scopeText.length && isInlineWhitespace(scopeText[splitPos])) {
+                            splitPos += 1;
+                        }
+                        pulled = true;
+                        break;
+                    }
+                }
+            }
+            if (!pulled && CLOSING_TRAILERS.has(scopeText[splitPos])) {
+                const prevChar = scopeText[splitPos - 1];
+                if (prevChar && !isWhitespace(prevChar)) {
+                    splitPos += 1;
+                    while (splitPos < scopeText.length && isInlineWhitespace(scopeText[splitPos])) {
+                        splitPos += 1;
+                    }
+                    pulled = true;
+                }
+            }
+        }
+        if (splitPos >= scopeText.length)
+            break;
+        // 3. Check newline splits: merge soft-wrapped lines unless line before \n ends with terminal punctuation
+        if (scopeText[splitPos - 1] === "\n") {
+            let beforeNewline = splitPos - 1;
+            while (beforeNewline > segStart &&
+                (scopeText[beforeNewline - 1] === "\r" || isInlineWhitespace(scopeText[beforeNewline - 1]))) {
+                beforeNewline -= 1;
+            }
+            const lineSegment = scopeText.slice(segStart, beforeNewline);
+            if (!TERMINAL_PUNCTUATION_END.test(lineSegment)) {
+                continue;
+            }
+        }
+        // 4. Trim trailing whitespace on the candidate sentence to inspect its ending token
+        let trimmedEnd = splitPos;
+        while (trimmedEnd > segStart && isWhitespace(scopeText[trimmedEnd - 1])) {
+            trimmedEnd -= 1;
+        }
+        const candidateBefore = scopeText.slice(segStart, trimmedEnd);
+        // Avoid splitting on common abbreviations or single-letter initials
+        if (KNOWN_ABBREVIATION_END.test(candidateBefore) ||
+            (SINGLE_INITIAL_END.test(candidateBefore) && !/^\s*$/u.test(scopeText.slice(splitPos)))) {
+            continue;
+        }
+        // 5. Avoid splitting in the middle of a balanced quote or bracket pair
+        if (hasUnbalancedPairs(scopeText, segStart, splitPos, protectedSpans)) {
+            continue;
+        }
+        // Emit trimmed sentence span
+        let trimmedStart = segStart;
+        while (trimmedStart < trimmedEnd && isWhitespace(scopeText[trimmedStart])) {
+            trimmedStart += 1;
+        }
+        if (trimmedStart < trimmedEnd) {
+            sentences.push({ from: trimmedStart, to: trimmedEnd });
+        }
+        segStart = splitPos;
+    }
+    // Final trailing segment
+    let finalStart = segStart;
+    let finalEnd = scopeText.length;
+    while (finalStart < finalEnd && isWhitespace(scopeText[finalStart]))
+        finalStart += 1;
+    while (finalEnd > finalStart && isWhitespace(scopeText[finalEnd - 1]))
+        finalEnd -= 1;
+    if (finalStart < finalEnd) {
+        sentences.push({ from: finalStart, to: finalEnd });
+    }
+    return sentences;
+}
+function findEnclosingQuotedScopes(scopeText, relRange, protectedSpans) {
+    const results = [];
+    const stack = [];
+    let doubleQuoteOpenEnd = -1;
+    for (let i = 0; i < scopeText.length; i += 1) {
+        if (isInsideProtectedSpan(protectedSpans, i))
+            continue;
+        const ch = scopeText[i];
+        if (ch === '"') {
+            if (doubleQuoteOpenEnd === -1) {
+                doubleQuoteOpenEnd = i + 1;
+            }
+            else {
+                const inner = { from: doubleQuoteOpenEnd, to: i };
+                if (inner.from < inner.to && rangeContains(inner, relRange)) {
+                    results.push(inner);
+                }
+                doubleQuoteOpenEnd = -1;
+            }
+            continue;
+        }
+        const expectedClose = PAIR_OPEN_TO_CLOSE[ch];
+        if (expectedClose) {
+            stack.push({ close: expectedClose, openEnd: i + 1 });
+        }
+        else if (PAIR_CLOSERS.has(ch)) {
+            for (let s = stack.length - 1; s >= 0; s -= 1) {
+                if (stack[s].close === ch) {
+                    const entry = stack[s];
+                    stack.length = s;
+                    const inner = { from: entry.openEnd, to: i };
+                    if (inner.from < inner.to && rangeContains(inner, relRange)) {
+                        results.push(inner);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    return sortRangesInnermostFirst(results);
+}
+const MAX_SENTENCE_SCOPE_LENGTH = 16384;
+/**
+ * Finds sentence ranges containing `range` within `scope`, sorted innermost-first.
+ * Handles both outer sentences and inner sentences inside multi-sentence quotes/brackets.
+ */
+function findContainingSentenceRanges(context, range, scope) {
+    if (scope.from >= scope.to || !rangeContains(scope, range))
+        return [];
+    if (scope.to - scope.from > MAX_SENTENCE_SCOPE_LENGTH)
+        return [];
+    const scopeText = context.text.slice(scope.from, scope.to);
+    if (scopeText.trim().length === 0)
+        return [];
+    const relRange = {
+        from: range.from - scope.from,
+        to: range.to - scope.from
+    };
+    const protectedSpans = collectProtectedSpans(context, scope, scopeText);
+    const candidates = [];
+    const outerSentences = splitScopeIntoSentences(scopeText, protectedSpans);
+    if (outerSentences.length > 1) {
+        for (const s of outerSentences) {
+            if (rangeContains(s, relRange)) {
+                candidates.push({ from: scope.from + s.from, to: scope.from + s.to });
+                break;
+            }
+        }
+    }
+    // Also check inner sentences inside multi-sentence quotes/brackets (e.g. `他说：“第一句。第二句。”然后走了。`)
+    const enclosingQuotes = findEnclosingQuotedScopes(scopeText, relRange, protectedSpans);
+    for (const q of enclosingQuotes) {
+        const subText = scopeText.slice(q.from, q.to);
+        const subProtected = [];
+        for (const sp of protectedSpans) {
+            if (sp.to <= q.from || sp.from >= q.to)
+                continue;
+            subProtected.push({
+                from: Math.max(0, sp.from - q.from),
+                to: Math.min(subText.length, sp.to - q.from)
+            });
+        }
+        const subSentences = splitScopeIntoSentences(subText, subProtected);
+        if (subSentences.length > 1) {
+            const subRel = {
+                from: relRange.from - q.from,
+                to: relRange.to - q.from
+            };
+            for (const s of subSentences) {
+                if (rangeContains(s, subRel)) {
+                    candidates.push({
+                        from: scope.from + q.from + s.from,
+                        to: scope.from + q.from + s.to
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    return sortRangesInnermostFirst(candidates);
+}
+
+function clampCandidateToScope(candidate, scope, current) {
+    if (!candidate || !scope || !rangeContains(scope, current))
+        return candidate;
+    if (rangeContains(scope, candidate))
+        return candidate;
+    const from = Math.max(candidate.from, scope.from);
+    const to = Math.min(candidate.to, scope.to);
+    if (from >= to)
+        return null;
+    const clamped = { from, to };
+    if (!rangeContains(clamped, current) || (clamped.from === current.from && clamped.to === current.to)) {
+        return null;
+    }
+    return clamped;
+}
 function isParagraphBoundaryLine(context, lineIndex, rules) {
     if (lineIndex < 0 || lineIndex >= context.lines.length)
         return true;
@@ -3902,10 +4425,17 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
         headingRanges.push(headings[idx].range);
     }
-    if (current.from === current.to)
-        candidates.push(expandWord(text, cursor, context.lineGraphemes));
+    if (current.from === current.to) {
+        candidates.push(expandWord(text, cursor, context.lineGraphemes, rules.subword));
+    }
     if (fenceContext) {
         const codeScope = fenceContext.contentRange ?? fenceContext.range;
+        if (rules.subword && current.from !== current.to) {
+            const wordRun = expandWordRun(text, current, context.lineGraphemes);
+            if (wordRun && rangeContains(codeScope, wordRun)) {
+                candidates.push(wordRun);
+            }
+        }
         const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
         const codeLine = getCodeLineRange(text, current);
         const inlinePairs = codeLine
@@ -3925,6 +4455,12 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         if (current.from !== current.to &&
             frontmatterInfo.inlineScope &&
             rangeContains(frontmatterInfo.inlineScope, current)) {
+            if (rules.subword) {
+                const wordRun = expandWordRun(text, current, context.lineGraphemes);
+                if (wordRun && rangeContains(frontmatterInfo.inlineScope, wordRun)) {
+                    candidates.push(wordRun);
+                }
+            }
             if (rules.pairs) {
                 candidates.push(...addSurroundingPairRanges(text, current, true, frontmatterInfo.inlineScope, false, false));
             }
@@ -3934,6 +4470,12 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     }
     else if (latexRanges.length > 0) {
         const latexScope = latexRanges[latexRanges.length - 1];
+        if (rules.subword && current.from !== current.to) {
+            const wordRun = expandWordRun(text, current, context.lineGraphemes);
+            if (wordRun && rangeContains(latexScope, wordRun)) {
+                candidates.push(wordRun);
+            }
+        }
         candidates.push(...sortRangesInnermostFirst([
             ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
             ...latexRanges
@@ -3968,8 +4510,21 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         if (current.from !== current.to &&
             tableInfo.cell?.contentRange &&
             rangeContains(tableInfo.cell.contentRange, current)) {
-            if (rules.pairs) {
-                candidates.push(...addSurroundingPairRanges(text, current, true, tableInfo.cell.contentRange, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+            const cellScope = tableInfo.cell.contentRange;
+            if (rules.subword) {
+                const wordRun = expandWordRun(text, current, context.lineGraphemes);
+                if (wordRun && rangeContains(cellScope, wordRun)) {
+                    candidates.push(wordRun);
+                }
+            }
+            const cellPairs = rules.pairs
+                ? addSurroundingPairRanges(text, current, true, cellScope, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                : [];
+            const cellSentences = rules.sentence
+                ? findContainingSentenceRanges(context, current, cellScope)
+                : [];
+            if (cellPairs.length > 0 || cellSentences.length > 0) {
+                candidates.push(...sortRangesInnermostFirst([...cellPairs, ...cellSentences]));
             }
             candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
@@ -3994,8 +4549,20 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                     to: itemEndLine.end
                 };
                 if (rangeContains(itemContentScope, current)) {
-                    if (rules.pairs) {
-                        candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+                    if (rules.subword) {
+                        const wordRun = expandWordRun(text, current, context.lineGraphemes);
+                        if (wordRun && rangeContains(itemContentScope, wordRun)) {
+                            candidates.push(wordRun);
+                        }
+                    }
+                    const itemPairs = rules.pairs
+                        ? addSurroundingPairRanges(text, current, true, itemContentScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                        : [];
+                    const itemSentences = rules.sentence
+                        ? findContainingSentenceRanges(context, current, itemContentScope)
+                        : [];
+                    if (itemPairs.length > 0 || itemSentences.length > 0) {
+                        candidates.push(...sortRangesInnermostFirst([...itemPairs, ...itemSentences]));
                     }
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));
                 }
@@ -4026,11 +4593,23 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         if (blockquoteRanges.some((range) => rangeContains(range, current))) {
             if (current.from !== current.to) {
                 const lineContentScope = getBlockquoteLineContentScope(context, blockquoteStructure, lineIndex);
+                if (rules.subword && lineContentScope && rangeContains(lineContentScope, current)) {
+                    const wordRun = expandWordRun(text, current, context.lineGraphemes);
+                    if (wordRun && rangeContains(lineContentScope, wordRun)) {
+                        candidates.push(wordRun);
+                    }
+                }
                 const quotePairScope = getBlockquoteParagraphScope(context, blockquoteStructure, lineIndex, (idx) => (rules.table && tableStructure?.lineToRow[idx] !== null) ||
                     (rules.pairs &&
                         isLineObsidianCommentDelimiter(context, idx, blockquoteStructure.lineInfos[idx]?.prefixLength ?? 0)));
-                if (rules.pairs && quotePairScope && rangeContains(quotePairScope, current)) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, quotePairScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+                const quotePairs = rules.pairs && quotePairScope && rangeContains(quotePairScope, current)
+                    ? addSurroundingPairRanges(text, current, true, quotePairScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                    : [];
+                const quoteSentences = rules.sentence && quotePairScope && rangeContains(quotePairScope, current)
+                    ? findContainingSentenceRanges(context, current, quotePairScope)
+                    : [];
+                if (quotePairs.length > 0 || quoteSentences.length > 0) {
+                    candidates.push(...sortRangesInnermostFirst([...quotePairs, ...quoteSentences]));
                 }
                 if (lineContentScope && rangeContains(lineContentScope, current)) {
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));
@@ -4057,8 +4636,28 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         const headingLineScope = { from: currentLine.start, to: currentLine.end };
         if (rangeContains(headingLineScope, current)) {
             if (current.from !== current.to) {
-                if (rules.pairs) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+                if (rules.subword) {
+                    const wordRun = expandWordRun(text, current, context.lineGraphemes);
+                    if (wordRun && rangeContains(headingLineScope, wordRun)) {
+                        candidates.push(wordRun);
+                    }
+                }
+                const headingPairs = rules.pairs
+                    ? addSurroundingPairRanges(text, current, true, headingLineScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                    : [];
+                let headingSentences = [];
+                if (rules.sentence) {
+                    const prefixMatch = currentLine.text.match(/^ {0,3}#{1,6}[ \t]+/u);
+                    const headingTextScope = {
+                        from: currentLine.start + (prefixMatch ? prefixMatch[0].length : 0),
+                        to: currentLine.end
+                    };
+                    if (rangeContains(headingTextScope, current)) {
+                        headingSentences = findContainingSentenceRanges(context, current, headingTextScope);
+                    }
+                }
+                if (headingPairs.length > 0 || headingSentences.length > 0) {
+                    candidates.push(...sortRangesInnermostFirst([...headingPairs, ...headingSentences]));
                 }
                 candidates.push(expandWordRun(text, current, context.lineGraphemes));
             }
@@ -4073,21 +4672,51 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         const paragraphRange = expandParagraph(context, current, rules);
         const endOffset = current.to > current.from ? current.to - 1 : current.from;
         const isSingleLine = lineNumberAt(text, endOffset, context.lines) === lineIndex;
+        const codeLineRange = rules.line ? getCodeLineRange(text, current) : null;
+        const multilineSentenceCandidates = [];
         if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
             const paragraphScope = paragraphRange ??
                 (currentLine ? { from: currentLine.start, to: currentLine.end } : { from: 0, to: text.length });
-            if (rules.pairs) {
-                candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context)));
+            if (rules.subword) {
+                const wordRun = expandWordRun(text, current, context.lineGraphemes);
+                if (wordRun && rangeContains(paragraphScope, wordRun)) {
+                    candidates.push(wordRun);
+                }
             }
-            candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
-            candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
-            candidates.push(expandWordRun(text, current, context.lineGraphemes));
-            candidates.push(expandToken(text, current, rules, context.lineGraphemes));
+            const pairRanges = rules.pairs
+                ? addSurroundingPairRanges(text, current, true, paragraphScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                : [];
+            const sentenceRanges = rules.sentence
+                ? findContainingSentenceRanges(context, current, paragraphScope)
+                : [];
+            const innermostSentence = sentenceRanges.length > 0 ? sentenceRanges[0] : null;
+            const pairsInsideSentence = innermostSentence
+                ? pairRanges.filter((pair) => rangeContains(innermostSentence, pair))
+                : pairRanges;
+            const outerPairsAndSentences = innermostSentence
+                ? sortRangesInnermostFirst([
+                    ...pairRanges.filter((pair) => !rangeContains(innermostSentence, pair)),
+                    ...sentenceRanges
+                ])
+                : [];
+            candidates.push(...pairsInsideSentence);
+            candidates.push(clampCandidateToScope(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes), innermostSentence, current));
+            candidates.push(clampCandidateToScope(expandBoundaryRun(text, current, rules, context.lineGraphemes), innermostSentence, current));
+            candidates.push(clampCandidateToScope(expandWordRun(text, current, context.lineGraphemes), innermostSentence, current));
+            candidates.push(clampCandidateToScope(expandToken(text, current, rules, context.lineGraphemes), innermostSentence, current));
+            for (const item of outerPairsAndSentences) {
+                if (!codeLineRange || rangeContains(codeLineRange, item)) {
+                    candidates.push(item);
+                }
+                else {
+                    multilineSentenceCandidates.push(item);
+                }
+            }
         }
-        if (rules.line) {
-            candidates.push(getCodeLineRange(text, current));
+        if (codeLineRange) {
+            candidates.push(codeLineRange);
         }
-        const blockCandidates = [];
+        const blockCandidates = [...multilineSentenceCandidates];
         if (rules.line && paragraphRange) {
             blockCandidates.push(paragraphRange);
         }
@@ -4316,6 +4945,8 @@ const en = {
         whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
         punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
         pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, links, embeds, comments, tags, and Markdown inline formatting." },
+        subword: { name: "Subwords (CamelCase / snake_case)", description: "Select individual subwords inside CamelCase, PascalCase, and snake_case identifiers before expanding to the full word." },
+        sentence: { name: "Sentences", description: "Expand to the enclosing sentence before expanding to the full line or paragraph." },
         line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
         list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
         blockquote: { name: "Blockquotes and callouts", description: "Expand through blockquote line content, callout body, and nested blockquote blocks." },
@@ -4346,6 +4977,8 @@ const zhCn = {
         whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
         punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
         pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、链接、双链嵌入、注释、嵌套标签及 Markdown 行内格式。" },
+        subword: { name: "子词（CamelCase / snake_case）", description: "在驼峰与下划线标识符中先选中单个子词，再扩选到完整标识符。" },
+        sentence: { name: "句子层级", description: "在扩选到整行或整段之前，先选中当前所在的句子。" },
         line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
         list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
         blockquote: { name: "引用块与 Callout", description: "在引用块与 Obsidian Callout 中依次扩选行内容、Callout 正文及嵌套引用块。" },
@@ -4376,6 +5009,8 @@ const zhTw = {
         whitespace: { name: "空白字元", description: "將連續空格、換行與定位字元作為擴大選取邊界。" },
         punctuation: { name: "標點與符號", description: "將相鄰標點與符號作為中間擴大選取邊界。" },
         pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、連結、雙向連結嵌入、註解、巢狀標籤與 Markdown 行內格式。" },
+        subword: { name: "子詞（CamelCase / snake_case）", description: "在駝峰與底線識別字中先選取單一子詞，再擴大到完整識別字。" },
+        sentence: { name: "句子層級", description: "在擴大到整行或整段之前，先選取目前所在的句子。" },
         line: { name: "段落與整行", description: "先擴大選取到目前這一行，再擴大到連續段落。" },
         list: { name: "清單層級", description: "在清單中依序擴大選取清單項目內容與目前清單區塊。" },
         blockquote: { name: "引用區塊與 Callout", description: "在引用區塊與 Obsidian Callout 中依序擴大選取行內容、Callout 正文與巢狀引用區塊。" },

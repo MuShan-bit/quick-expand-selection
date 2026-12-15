@@ -19,6 +19,7 @@ English | [简体中文](README.zh-CN.md)
 - **Blockquotes, Callouts, Tables, and YAML Frontmatter** — Expands nested `> >` blockquotes and Obsidian Callouts (`> [!note]`), GFM tables (`cell content → cell → row → table`), and YAML frontmatter properties (`value → key-value → frontmatter content → full frontmatter`).
 - **IDE-style fenced code blocks** — Handles string quotes safely (even with apostrophes like `"don't"`), distinguishes single-line vs. multi-line brackets, selects the inner code body before the full fenced block, and ignores `#` comments so they never break Markdown heading sections.
 - **Nested LaTeX math support** — Expands nested environments innermost-first (e.g., `\begin{aligned}` inside `$$...$$`) while ignoring plain currency amounts like `$5 ... $10`.
+- **Optional subword & sentence layers** — Enable **Subwords (CamelCase / snake_case)** for JetBrains CamelHumps-style identifier splitting (`getUserName`, `XMLHttpRequest`, `quick_expand_selection`) and **Sentences** for multilingual sentence expansion (respecting quotes, abbreviations like `e.g.`/`Dr.`, decimals `3.14`, versions `v1.1.0`, and CJK punctuation `。！？；`).
 - **CJK word segmentation** — Uses `Intl.Segmenter` so a collapsed cursor in Chinese or Japanese prose selects an individual word before expanding to the full character run.
 - **Full multi-cursor support** — Expands and shrinks each cursor independently, cleanly handles merging at full-document scope, and restores all cursors when shrinking back.
 - **Reliable shrink history** — Steps cleanly back through every expansion level—including from full-document selections and notes with YAML frontmatter / Live Preview properties—and collapses to a cursor when no history remains.
@@ -124,6 +125,8 @@ Open **Settings → Quick Expand Selection** to enable or disable individual exp
 | **Whitespace** | On | Treat consecutive spaces and tabs as intermediate expansion boundaries. |
 | **Punctuation and symbols** | On | Treat adjacent punctuation and symbols as intermediate expansion boundaries (and include them in non-whitespace tokens). |
 | **Pairs and inline syntax** | On | Expand inner-then-outer across brackets, quotes, Markdown links/images (`[text](url)`, `![alt](url)`), Obsidian wikilinks/embeds/comments/tags (`[[...]]`, `![[...]]`, `%%...%%`, `#nested/tag`), and Markdown inline formatting (`**...**`, `~~...~~`, `==...==`, `` `...` ``). |
+| **Subwords (CamelCase / snake_case)** | Off | Select individual subwords inside CamelCase, PascalCase, acronyms (`XMLHttpRequest`), and `snake_case` identifiers before expanding to the full word. |
+| **Sentences** | Off | Expand to the enclosing sentence before expanding to the full line or paragraph, handling quotes, common abbreviations, decimals/versions, and CJK punctuation (`。！？；`). |
 | **Paragraphs and lines** | On | Expand to the current line, then to the enclosing paragraph. |
 | **List hierarchy** | On | Expand through list-item content, list item with marker, nested list block, and parent list blocks. |
 | **Blockquotes and callouts** | On | Expand through blockquote line content, blockquote line, Obsidian Callout body, and nested blockquote blocks. |

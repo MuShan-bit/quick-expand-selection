@@ -245,3 +245,41 @@ test("supports multi-cursor expand and shrink across frontmatter, callout, and t
   history = shrinkWithHistory(history, editor);
   assert.deepEqual(selectedTexts(editor), ["Demo", "Quoted", "one"]);
 });
+
+test("supports multi-cursor expand and shrink with subword and sentence rules enabled", () => {
+  const text = "Use getUserName here. Check quick_expand_selection too.";
+  const rules = { ...allRules, subword: true, sentence: true };
+  const cursors = [
+    text.indexOf("User"),
+    text.indexOf("expand")
+  ].map((pos) => ({ anchor: pos, head: pos }));
+  const editor = createMockEditor(text, cursors);
+
+  let history: EditorHistory | undefined;
+  history = expandWithHistory(history, editor, rules);
+  assert.deepEqual(selectedTexts(editor), ["User", "expand"]);
+
+  history = expandWithHistory(history, editor, rules);
+  assert.deepEqual(selectedTexts(editor), ["getUserName", "quick_expand_selection"]);
+
+  history = expandWithHistory(history, editor, rules);
+  assert.deepEqual(selectedTexts(editor), [" getUserName ", " quick_expand_selection "]);
+
+  history = expandWithHistory(history, editor, rules);
+  assert.deepEqual(selectedTexts(editor), ["Use getUserName here.", "Check quick_expand_selection too."]);
+
+  history = expandWithHistory(history, editor, rules);
+  assert.deepEqual(selectedTexts(editor), [text]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["Use getUserName here.", "Check quick_expand_selection too."]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), [" getUserName ", " quick_expand_selection "]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["getUserName", "quick_expand_selection"]);
+
+  history = shrinkWithHistory(history, editor);
+  assert.deepEqual(selectedTexts(editor), ["User", "expand"]);
+});
