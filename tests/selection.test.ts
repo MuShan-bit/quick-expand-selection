@@ -3856,4 +3856,93 @@ test("expands sentences cleanly across English, CJK, quotes, abbreviations, vers
     "First ",
     enDoc
   ]);
+
+  // Multi-line blockquote & callout sentences strip `> ` on single-line sentences and preserve line content
+  const multiQuoteSent = "> First sentence.\n> Second sentence.";
+  assert.deepEqual(expandWith(multiQuoteSent, multiQuoteSent.indexOf("Second"), sentenceRules), [
+    "Second",
+    "Second sentence.",
+    "> Second sentence.",
+    multiQuoteSent
+  ]);
+  const wrappedQuoteSent = "> First line\n> continues here. Second sentence.";
+  assert.deepEqual(expandWith(wrappedQuoteSent, wrappedQuoteSent.indexOf("First"), sentenceRules), [
+    "First",
+    "First line",
+    "> First line",
+    "> First line\n> continues here.",
+    wrappedQuoteSent
+  ]);
+
+  // CJK prose with URL followed directly by `。` splits cleanly
+  const cjkUrl = "访问 https://a.com/x.y。下一句。";
+  assert.deepEqual(expandWith(cjkUrl, cjkUrl.indexOf("访问"), sentenceRules), [
+    "访问",
+    "访问 ",
+    "访问 https://a.com/x.y。",
+    cjkUrl
+  ]);
+
+  // Underscore italic/bold wrapping trailing period splits cleanly
+  const underscoreBold = "Check __bold.__ Next sentence.";
+  assert.ok(expandWith(underscoreBold, underscoreBold.indexOf("bold"), sentenceRules).includes("Check __bold.__"));
+  const underscoreEm = "Check _em._ Next sentence.";
+  assert.ok(expandWith(underscoreEm, underscoreEm.indexOf("em"), sentenceRules).includes("Check _em._"));
+
+  // Inline code ending with sentence punctuation splits cleanly while internal dots stay protected
+  const codeEndSent = "Run `code.` Next sentence.";
+  assert.ok(expandWith(codeEndSent, codeEndSent.indexOf("Run"), sentenceRules).includes("Run `code.`"));
+  const codeInternalDot = "Run `a. b` today. Next sentence.";
+  assert.ok(expandWith(codeInternalDot, codeInternalDot.indexOf("Run"), sentenceRules).includes("Run `a. b` today."));
+
+  // Single-quoted multi-sentence spans and curly apostrophes inside curly quotes
+  const singleQuoteMulti = "She said 'First. Second.' Then she left.";
+  const sqSteps = expandWith(singleQuoteMulti, singleQuoteMulti.indexOf("First"), sentenceRules);
+  assert.ok(sqSteps.includes("First."));
+  assert.ok(sqSteps.includes("First. Second."));
+  assert.ok(sqSteps.includes("'First. Second.'"));
+  assert.ok(sqSteps.includes("She said 'First. Second.'"));
+
+  const curlyAposQuote = "She said ‘I don’t know. Really.’ Next.";
+  const caSteps = expandWith(curlyAposQuote, curlyAposQuote.indexOf("know"), sentenceRules);
+  assert.ok(caSteps.includes("I don’t know."));
+  assert.ok(caSteps.includes("I don’t know. Really."));
+  assert.ok(caSteps.includes("She said ‘I don’t know. Really.’"));
+
+  // CJK word-run step is preserved before sentence in lists, blockquotes, tables, and headings
+  const cjkList = "- 写作很重要。下一句。";
+  assert.deepEqual(expandWith(cjkList, cjkList.indexOf("写"), sentenceRules), [
+    "写作",
+    "写作很重要",
+    "写作很重要。",
+    "写作很重要。下一句。",
+    cjkList
+  ]);
+
+  // Single-sentence paragraph still expands to sentence when rules.line is disabled
+  const singleSentPara = "Only one sentence here.\n\nSecond paragraph.";
+  const sentenceNoLine: SelectionRules = { ...sentenceRules, line: false };
+  assert.deepEqual(expandWith(singleSentPara, singleSentPara.indexOf("Only"), sentenceNoLine), [
+    "Only",
+    "Only ",
+    "Only one sentence here.",
+    singleSentPara
+  ]);
+
+  // Fallback splitter without Intl.Segmenter handles Markdown formatting around sentence endings
+  const intlObj2 = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter2 = intlObj2.Segmenter;
+  try {
+    intlObj2.Segmenter = undefined;
+    assert.ok(expandWith(boldSentence, boldSentence.indexOf("bold"), sentenceRules).includes("Check **bold.**"));
+    assert.ok(expandWith(underscoreEm, underscoreEm.indexOf("em"), sentenceRules).includes("Check _em._"));
+  } finally {
+    intlObj2.Segmenter = originalSegmenter2;
+  }
+
+  // Performance regression guard: 15KB quoted multi-sentence paragraph stays linear and fast
+  const longQuoted = `"${"Check v1.2.3 and foo.bar. ".repeat(600)}" Next.`;
+  const startMs = performance.now();
+  expandSelection(longQuoted, { anchor: 10, head: 15 }, sentenceRules);
+  assert.ok(performance.now() - startMs < 250, "expected O(N) sentence splitting on 15KB quoted paragraph");
 });

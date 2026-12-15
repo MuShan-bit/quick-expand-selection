@@ -777,6 +777,15 @@ function addAsymmetricPairRanges(
       stack.push({ opening: character, index });
       continue;
     }
+    if (
+      character === "’" &&
+      index > scope.from &&
+      index + 1 < scope.to &&
+      /[\p{L}\p{N}]/u.test(getCodePointBefore(text, index)) &&
+      /[\p{L}]/u.test(getCodePointAt(text, index + 1))
+    ) {
+      continue;
+    }
     const opening = ASYMMETRIC_CLOSING_TO_OPENING[character];
     if (!opening) continue;
     for (let stackIndex = stack.length - 1; stackIndex >= 0; stackIndex -= 1) {
