@@ -7,7 +7,6 @@ import {
   normalizeSelectionRules,
   offsetToPosition,
   positionToOffset,
-  shrinkSelection,
   type SelectionRules,
   type SelectionState
 } from "../src/selection";
@@ -128,16 +127,6 @@ test("whitespace and punctuation toggles change their boundaries", () => {
   const withoutWhitespace = expandSelection(whitespaceText, word, { ...allRules, whitespace: false });
   assert.equal(selected(whitespaceText, withWhitespace), "one ");
   assert.equal(selected(whitespaceText, withoutWhitespace), "one two");
-});
-
-test("shrink returns the prior selection and then collapses the cursor", () => {
-  const history: SelectionState[] = [
-    { anchor: 4, head: 8 },
-    { anchor: 0, head: 12 },
-    { anchor: 0, head: 20 }
-  ];
-  assert.deepEqual(shrinkSelection(history.slice(0, -1), history[2]), history[1]);
-  assert.deepEqual(shrinkSelection([], history[0]), { anchor: 8, head: 8 });
 });
 
 test("converts between line/ch positions and offsets", () => {

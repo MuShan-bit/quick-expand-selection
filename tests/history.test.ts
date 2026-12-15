@@ -161,3 +161,16 @@ test("supports multi-cursor expand, merge at full document, and full restore on 
   history = shrinkWithHistory(history, editor);
   assert.deepEqual(selectedTexts(editor), ["apple", "banana"]);
 });
+
+test("shrinkWithHistory collapses a manual selection to its head when no history exists", () => {
+  const text = "hello world";
+  const editor = createMockEditor(text, [{ anchor: 2, head: 8 }]);
+  const history = shrinkWithHistory(undefined, editor);
+  assert.deepEqual(editor.current, [{ anchor: 8, head: 8 }]);
+  assert.deepEqual(history.snapshots, [[{ anchor: 8, head: 8 }]]);
+
+  // Backward selection collapses to head as well
+  const backwardEditor = createMockEditor(text, [{ anchor: 8, head: 2 }]);
+  shrinkWithHistory(undefined, backwardEditor);
+  assert.deepEqual(backwardEditor.current, [{ anchor: 2, head: 2 }]);
+});
