@@ -1153,18 +1153,132 @@ function segmentGraphemesInSlice(text, sliceStart, sliceEnd) {
     }
     return segments;
 }
-function getLineGraphemes(text, offset, cache) {
+const LONG_LINE_GRAPHEME_THRESHOLD = 4096;
+const GRAPHEME_WINDOW_INITIAL_RADIUS = 512;
+const windowedGraphemeCache = new WeakMap();
+function isSafeGraphemeBoundaryCodeUnit(code) {
+    // Printable ASCII (0x20..0x7E), Tab (0x09), and CJK Unified Ideographs (0x4E00..0x9FFF)
+    // have UAX #29 GCB=Other, Extended_Pictographic=No, InCB=None.
+    // Two adjacent code units from this set unconditionally form a grapheme cluster boundary (GB999)
+    // and reset all stateful UAX #29 lookback automata (RI parity, ZWJ, Hangul, Indic).
+    return (code >= 0x20 && code <= 0x7e) || code === 0x09 || (code >= 0x4e00 && code <= 0x9fff);
+}
+function findSafeSplitLeft(text, lineStartOffset, target) {
+    let pos = Math.max(lineStartOffset, target);
+    while (pos > lineStartOffset) {
+        if (isSafeGraphemeBoundaryCodeUnit(text.charCodeAt(pos - 1)) &&
+            isSafeGraphemeBoundaryCodeUnit(text.charCodeAt(pos))) {
+            return pos;
+        }
+        pos -= 1;
+    }
+    return lineStartOffset;
+}
+function findSafeSplitRight(text, lineStartOffset, lineEndOffset, target) {
+    let pos = Math.max(lineStartOffset + 1, Math.min(lineEndOffset, target));
+    while (pos < lineEndOffset) {
+        if (isSafeGraphemeBoundaryCodeUnit(text.charCodeAt(pos - 1)) &&
+            isSafeGraphemeBoundaryCodeUnit(text.charCodeAt(pos))) {
+            return pos;
+        }
+        pos += 1;
+    }
+    return lineEndOffset;
+}
+function getWindowCacheFor(cache) {
+    if (!cache)
+        return undefined;
+    let winMap = windowedGraphemeCache.get(cache);
+    if (!winMap) {
+        winMap = new Map();
+        windowedGraphemeCache.set(cache, winMap);
+    }
+    return winMap;
+}
+function getGraphemeWindow(text, offset, cache, focusFrom, focusTo) {
     if (text.length === 0)
-        return [];
+        return null;
     const safeOffset = clamp(offset, 0, text.length - 1);
     const start = lineStart(text, safeOffset);
-    const cached = cache?.get(start);
-    if (cached)
-        return cached;
     const end = Math.min(text.length, lineEnd(text, safeOffset) + 1);
-    const graphemes = segmentGraphemesInSlice(text, start, end);
-    cache?.set(start, graphemes);
-    return graphemes;
+    const cachedFull = cache?.get(start);
+    if (cachedFull) {
+        return {
+            lineStart: start,
+            lineEnd: end,
+            winStart: start,
+            winEnd: end,
+            graphemes: cachedFull
+        };
+    }
+    if (end - start <= LONG_LINE_GRAPHEME_THRESHOLD) {
+        const graphemes = segmentGraphemesInSlice(text, start, end);
+        cache?.set(start, graphemes);
+        return {
+            lineStart: start,
+            lineEnd: end,
+            winStart: start,
+            winEnd: end,
+            graphemes
+        };
+    }
+    const needFrom = clamp(focusFrom ?? safeOffset, start, end - 1);
+    const needTo = clamp(focusTo ?? safeOffset + 1, needFrom + 1, end);
+    const winMap = getWindowCacheFor(cache);
+    const cachedWin = winMap?.get(start);
+    if (cachedWin && cachedWin.winStart <= needFrom && cachedWin.winEnd >= needTo) {
+        return cachedWin;
+    }
+    const winStart = findSafeSplitLeft(text, start, needFrom - GRAPHEME_WINDOW_INITIAL_RADIUS);
+    const winEnd = findSafeSplitRight(text, start, end, needTo + GRAPHEME_WINDOW_INITIAL_RADIUS);
+    const graphemes = segmentGraphemesInSlice(text, winStart, winEnd);
+    const win = {
+        lineStart: start,
+        lineEnd: end,
+        winStart,
+        winEnd,
+        graphemes
+    };
+    if (winStart === start && winEnd === end) {
+        cache?.set(start, graphemes);
+        winMap?.delete(start);
+    }
+    else {
+        winMap?.set(start, win);
+    }
+    return win;
+}
+function expandWindowLeft(text, win, cache, step) {
+    if (win.winStart <= win.lineStart)
+        return 0;
+    const newWinStart = findSafeSplitLeft(text, win.lineStart, win.winStart - step);
+    if (newWinStart >= win.winStart)
+        return 0;
+    const prefix = segmentGraphemesInSlice(text, newWinStart, win.winStart);
+    win.graphemes = prefix.concat(win.graphemes);
+    win.winStart = newWinStart;
+    if (win.winStart === win.lineStart && win.winEnd === win.lineEnd) {
+        cache?.set(win.lineStart, win.graphemes);
+        getWindowCacheFor(cache)?.delete(win.lineStart);
+    }
+    return prefix.length;
+}
+function expandWindowRight(text, win, cache, step) {
+    if (win.winEnd >= win.lineEnd)
+        return 0;
+    const newWinEnd = findSafeSplitRight(text, win.lineStart, win.lineEnd, win.winEnd + step);
+    if (newWinEnd <= win.winEnd)
+        return 0;
+    const suffix = segmentGraphemesInSlice(text, win.winEnd, newWinEnd);
+    for (let i = 0; i < suffix.length; i += 1) {
+        win.graphemes.push(suffix[i]);
+    }
+    win.winEnd = newWinEnd;
+    if (win.winStart === win.lineStart && win.winEnd === win.lineEnd) {
+        cache?.set(win.lineStart, win.graphemes);
+        getWindowCacheFor(cache)?.delete(win.lineStart);
+    }
+    return suffix.length;
 }
 function findGraphemeIndex(graphemes, offset) {
     let low = 0;
@@ -1201,26 +1315,55 @@ function expandWord(text, offset, lineGraphemes) {
     if (text.length === 0 || offset < 0)
         return null;
     const clampedOffset = offset >= text.length ? text.length - 1 : offset;
-    const graphemes = getLineGraphemes(text, clampedOffset, lineGraphemes);
-    let index = findGraphemeIndex(graphemes, clampedOffset);
+    const win = getGraphemeWindow(text, clampedOffset, lineGraphemes);
+    if (!win)
+        return null;
+    let index = findGraphemeIndex(win.graphemes, clampedOffset);
     if (index === -1)
         return null;
-    if (!isWord(graphemes[index].segment) &&
-        (clampedOffset === graphemes[index].from || graphemes[index].segment === "\r\n") &&
-        index > 0 &&
-        isWord(graphemes[index - 1].segment)) {
-        index -= 1;
+    if (!isWord(win.graphemes[index].segment) &&
+        (clampedOffset === win.graphemes[index].from || win.graphemes[index].segment === "\r\n")) {
+        if (index === 0 && win.winStart > win.lineStart) {
+            index += expandWindowLeft(text, win, lineGraphemes, GRAPHEME_WINDOW_INITIAL_RADIUS);
+        }
+        if (index > 0 && isWord(win.graphemes[index - 1].segment)) {
+            index -= 1;
+        }
     }
-    const current = graphemes[index];
+    const current = win.graphemes[index];
     if (isWord(current.segment)) {
         let fromIndex = index;
         let toIndex = index;
-        while (fromIndex > 0 && isWord(graphemes[fromIndex - 1].segment))
-            fromIndex -= 1;
-        while (toIndex + 1 < graphemes.length && isWord(graphemes[toIndex + 1].segment))
-            toIndex += 1;
-        const from = graphemes[fromIndex].from;
-        const to = graphemes[toIndex].to;
+        let leftStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+        while (true) {
+            while (fromIndex > 0 && isWord(win.graphemes[fromIndex - 1].segment)) {
+                fromIndex -= 1;
+            }
+            if (fromIndex === 0 && win.winStart > win.lineStart) {
+                const added = expandWindowLeft(text, win, lineGraphemes, leftStep);
+                fromIndex += added;
+                toIndex += added;
+                leftStep *= 2;
+                if (added > 0)
+                    continue;
+            }
+            break;
+        }
+        let rightStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+        while (true) {
+            while (toIndex + 1 < win.graphemes.length && isWord(win.graphemes[toIndex + 1].segment)) {
+                toIndex += 1;
+            }
+            if (toIndex + 1 === win.graphemes.length && win.winEnd < win.lineEnd) {
+                const added = expandWindowRight(text, win, lineGraphemes, rightStep);
+                rightStep *= 2;
+                if (added > 0)
+                    continue;
+            }
+            break;
+        }
+        const from = win.graphemes[fromIndex].from;
+        const to = win.graphemes[toIndex].to;
         const run = text.slice(from, to);
         if (wordSegmenter && CJK.test(run)) {
             const relativeOffset = current.from - from;
@@ -1243,25 +1386,113 @@ function expandRunByGrapheme(text, range, predicate, lineGraphemes) {
     const candidate = normalizeRange(range, text.length);
     if (candidate.from >= candidate.to)
         return null;
-    if (candidate.to > lineEnd(text, candidate.from))
+    const lineEndOffset = lineEnd(text, candidate.from);
+    if (candidate.to > lineEndOffset)
         return null;
-    const graphemes = getLineGraphemes(text, candidate.from, lineGraphemes);
-    const startIndex = findGraphemeIndex(graphemes, candidate.from);
-    const endIndex = findGraphemeIndex(graphemes, candidate.to - 1);
+    // For huge selections on ultra-long lines, verify predicate in safe-split chunks so mismatches
+    // bail out early without segmenting the entire selection.
+    if (candidate.to - candidate.from > LONG_LINE_GRAPHEME_THRESHOLD) {
+        const start = lineStart(text, candidate.from);
+        const end = Math.min(text.length, lineEndOffset + 1);
+        let chunkStart = findSafeSplitLeft(text, start, candidate.from);
+        while (chunkStart < candidate.to) {
+            const chunkEnd = findSafeSplitRight(text, start, end, Math.min(end, chunkStart + LONG_LINE_GRAPHEME_THRESHOLD));
+            const chunkGraphemes = segmentGraphemesInSlice(text, chunkStart, chunkEnd);
+            for (let i = 0; i < chunkGraphemes.length; i += 1) {
+                const g = chunkGraphemes[i];
+                if (g.to <= candidate.from)
+                    continue;
+                if (g.from >= candidate.to)
+                    break;
+                if (!predicate(g.segment))
+                    return null;
+            }
+            if (chunkEnd <= chunkStart)
+                break;
+            chunkStart = chunkEnd;
+        }
+        const leftWin = getGraphemeWindow(text, candidate.from, lineGraphemes, candidate.from, candidate.from + 1);
+        const rightWin = getGraphemeWindow(text, candidate.to - 1, lineGraphemes, candidate.to - 1, candidate.to);
+        if (!leftWin || !rightWin)
+            return null;
+        let fromIndex = findGraphemeIndex(leftWin.graphemes, candidate.from);
+        let toIndex = findGraphemeIndex(rightWin.graphemes, candidate.to - 1);
+        if (fromIndex === -1 || toIndex === -1)
+            return null;
+        let leftStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+        while (true) {
+            while (fromIndex > 0 && predicate(leftWin.graphemes[fromIndex - 1].segment)) {
+                fromIndex -= 1;
+            }
+            if (fromIndex === 0 && leftWin.winStart > leftWin.lineStart) {
+                const added = expandWindowLeft(text, leftWin, lineGraphemes, leftStep);
+                fromIndex += added;
+                leftStep *= 2;
+                if (added > 0)
+                    continue;
+            }
+            break;
+        }
+        let rightStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+        while (true) {
+            while (toIndex + 1 < rightWin.graphemes.length && predicate(rightWin.graphemes[toIndex + 1].segment)) {
+                toIndex += 1;
+            }
+            if (toIndex + 1 === rightWin.graphemes.length && rightWin.winEnd < rightWin.lineEnd) {
+                const added = expandWindowRight(text, rightWin, lineGraphemes, rightStep);
+                rightStep *= 2;
+                if (added > 0)
+                    continue;
+            }
+            break;
+        }
+        const from = leftWin.graphemes[fromIndex].from;
+        const to = rightWin.graphemes[toIndex].to;
+        return from === candidate.from && to === candidate.to ? null : { from, to };
+    }
+    const win = getGraphemeWindow(text, candidate.from, lineGraphemes, candidate.from, candidate.to);
+    if (!win)
+        return null;
+    const startIndex = findGraphemeIndex(win.graphemes, candidate.from);
+    const endIndex = findGraphemeIndex(win.graphemes, candidate.to - 1);
     if (startIndex === -1 || endIndex === -1)
         return null;
     for (let index = startIndex; index <= endIndex; index += 1) {
-        if (!predicate(graphemes[index].segment))
+        if (!predicate(win.graphemes[index].segment))
             return null;
     }
     let fromIndex = startIndex;
     let toIndex = endIndex;
-    while (fromIndex > 0 && predicate(graphemes[fromIndex - 1].segment))
-        fromIndex -= 1;
-    while (toIndex + 1 < graphemes.length && predicate(graphemes[toIndex + 1].segment))
-        toIndex += 1;
-    const from = graphemes[fromIndex].from;
-    const to = graphemes[toIndex].to;
+    let leftStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+    while (true) {
+        while (fromIndex > 0 && predicate(win.graphemes[fromIndex - 1].segment)) {
+            fromIndex -= 1;
+        }
+        if (fromIndex === 0 && win.winStart > win.lineStart) {
+            const added = expandWindowLeft(text, win, lineGraphemes, leftStep);
+            fromIndex += added;
+            toIndex += added;
+            leftStep *= 2;
+            if (added > 0)
+                continue;
+        }
+        break;
+    }
+    let rightStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+    while (true) {
+        while (toIndex + 1 < win.graphemes.length && predicate(win.graphemes[toIndex + 1].segment)) {
+            toIndex += 1;
+        }
+        if (toIndex + 1 === win.graphemes.length && win.winEnd < win.lineEnd) {
+            const added = expandWindowRight(text, win, lineGraphemes, rightStep);
+            rightStep *= 2;
+            if (added > 0)
+                continue;
+        }
+        break;
+    }
+    const from = win.graphemes[fromIndex].from;
+    const to = win.graphemes[toIndex].to;
     return from === candidate.from && to === candidate.to ? null : { from, to };
 }
 function expandEdgesByGrapheme(text, candidate, predicate, lineGraphemes) {
@@ -1269,34 +1500,58 @@ function expandEdgesByGrapheme(text, candidate, predicate, lineGraphemes) {
     let to = candidate.to;
     const startsWithLineBreak = from < to && (text[from] === "\n" || (text[from] === "\r" && text[from + 1] === "\n"));
     const endsWithLineBreak = to > from && text[to - 1] === "\n";
-    const leftGraphemes = startsWithLineBreak
-        ? []
-        : getLineGraphemes(text, candidate.from, lineGraphemes);
-    if (from > 0 && leftGraphemes.length > 0) {
-        let leftIndex = findGraphemeIndex(leftGraphemes, from);
+    const leftWin = startsWithLineBreak
+        ? null
+        : getGraphemeWindow(text, candidate.from, lineGraphemes, candidate.from, candidate.from + 1);
+    if (from > 0 && leftWin && leftWin.graphemes.length > 0) {
+        let leftIndex = findGraphemeIndex(leftWin.graphemes, from);
         if (leftIndex !== -1) {
-            if (leftGraphemes[leftIndex].from < from && predicate(leftGraphemes[leftIndex].segment)) {
-                from = leftGraphemes[leftIndex].from;
+            if (leftWin.graphemes[leftIndex].from < from && predicate(leftWin.graphemes[leftIndex].segment)) {
+                from = leftWin.graphemes[leftIndex].from;
             }
-            if (leftGraphemes[leftIndex].from === from) {
-                while (leftIndex > 0 && predicate(leftGraphemes[leftIndex - 1].segment)) {
-                    leftIndex -= 1;
-                    from = leftGraphemes[leftIndex].from;
+            if (leftWin.graphemes[leftIndex].from === from) {
+                let leftStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+                while (true) {
+                    while (leftIndex > 0 && predicate(leftWin.graphemes[leftIndex - 1].segment)) {
+                        leftIndex -= 1;
+                        from = leftWin.graphemes[leftIndex].from;
+                    }
+                    if (leftIndex === 0 && leftWin.winStart > leftWin.lineStart) {
+                        const added = expandWindowLeft(text, leftWin, lineGraphemes, leftStep);
+                        leftIndex += added;
+                        leftStep *= 2;
+                        if (added > 0)
+                            continue;
+                    }
+                    break;
                 }
             }
         }
     }
     if (to < text.length && !endsWithLineBreak) {
-        const canReuseLeft = leftGraphemes.length > 0 &&
-            to >= leftGraphemes[0].from &&
-            to < leftGraphemes[leftGraphemes.length - 1].to;
-        const rightGraphemes = canReuseLeft ? leftGraphemes : getLineGraphemes(text, to, lineGraphemes);
-        let rightIndex = findGraphemeIndex(rightGraphemes, to);
-        while (rightIndex !== -1 &&
-            rightIndex < rightGraphemes.length &&
-            predicate(rightGraphemes[rightIndex].segment)) {
-            to = rightGraphemes[rightIndex].to;
-            rightIndex += 1;
+        const canReuseLeft = leftWin !== null && to >= leftWin.winStart && to < leftWin.winEnd;
+        const rightWin = canReuseLeft
+            ? leftWin
+            : getGraphemeWindow(text, to, lineGraphemes, to, to + 1);
+        if (rightWin && rightWin.graphemes.length > 0) {
+            let rightIndex = findGraphemeIndex(rightWin.graphemes, to);
+            if (rightIndex !== -1) {
+                let rightStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
+                while (true) {
+                    while (rightIndex < rightWin.graphemes.length &&
+                        predicate(rightWin.graphemes[rightIndex].segment)) {
+                        to = rightWin.graphemes[rightIndex].to;
+                        rightIndex += 1;
+                    }
+                    if (rightIndex === rightWin.graphemes.length && rightWin.winEnd < rightWin.lineEnd) {
+                        const added = expandWindowRight(text, rightWin, lineGraphemes, rightStep);
+                        rightStep *= 2;
+                        if (added > 0)
+                            continue;
+                    }
+                    break;
+                }
+            }
         }
     }
     return { from, to };
