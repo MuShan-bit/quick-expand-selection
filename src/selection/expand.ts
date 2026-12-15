@@ -178,7 +178,11 @@ export function expandSelection(
         ? getListExpansionRanges(context, listStructure, current, rules)
         : [];
     if (listRanges.some((range) => rangeContains(range, current))) {
-      candidates.push(...listRanges);
+      candidates.push(
+        ...(multilineCommentRanges.length > 0
+          ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+          : listRanges)
+      );
     } else if (rules.line) {
       candidates.push(getCodeLineRange(text, current));
       candidates.push(expandParagraph(context, current, rules.pairs));
@@ -212,7 +216,11 @@ export function expandSelection(
           candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
       }
-      candidates.push(...listRanges);
+      candidates.push(
+        ...(multilineCommentRanges.length > 0
+          ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+          : listRanges)
+      );
     } else {
       if (rules.pairs && current.from !== current.to) {
         const containingSpan = getDocumentInlineCodeSpans(context).find((span) =>

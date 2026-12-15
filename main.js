@@ -2500,7 +2500,7 @@ const ASYMMETRIC_CLOSING_TO_OPENING = {
     "”": "“",
     "’": "‘"
 };
-function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeMarkdownLinks = false) {
+function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeMarkdownLinks = false, tagExcludedSpans) {
     const ranges = [];
     const stack = [];
     // Maps offset immediately after `]` to the matching `[` openIndex for Markdown links/images
@@ -2550,6 +2550,7 @@ function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeM
                 text[index - 1] === "]";
             if (isOuterOfWikilink) {
                 pushPairWithInner(ranges, openIndex, openIndex + 2, index - 1, index + 1, range);
+                tagExcludedSpans?.push({ from: openIndex, to: index + 1 });
                 // Obsidian embed: ![[Note|Alias]]
                 if (includeMarkdownLinks &&
                     openIndex > scope.from &&
@@ -2569,6 +2570,7 @@ function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeM
                 else if (opening === "(") {
                     const linkBracketOpen = bracketOpenByAfterClose.get(openIndex);
                     if (linkBracketOpen !== undefined) {
+                        tagExcludedSpans?.push({ from: openIndex, to: index + 1 });
                         const hasLeadingBang = linkBracketOpen > scope.from &&
                             text[linkBracketOpen - 1] === "!" &&
                             !isEscaped(text, linkBracketOpen - 1);
@@ -2596,16 +2598,45 @@ function isInsideSkippedSpans(pos, end, skippedSpans) {
     }
     return false;
 }
+function mergeSortedRanges(ranges) {
+    if (ranges.length <= 1)
+        return ranges.map((r) => ({ from: r.from, to: r.to }));
+    const sorted = [...ranges].sort((a, b) => a.from - b.from || a.to - b.to);
+    const merged = [{ from: sorted[0].from, to: sorted[0].to }];
+    for (let i = 1; i < sorted.length; i += 1) {
+        const prev = merged[merged.length - 1];
+        const curr = sorted[i];
+        if (curr.from <= prev.to) {
+            if (curr.to > prev.to)
+                prev.to = curr.to;
+        }
+        else {
+            merged.push({ from: curr.from, to: curr.to });
+        }
+    }
+    return merged;
+}
 function addObsidianTagRanges(text, scope, range, skippedSpans = []) {
     const ranges = [];
-    const scopeText = text.slice(scope.from, scope.to);
-    if (!scopeText.includes("#"))
+    // Obsidian tags cannot contain whitespace or span across lines
+    for (let i = range.from; i < range.to; i += 1) {
+        if (isWhitespace(text[i]))
+            return ranges;
+    }
+    // Restrict scan to the single line containing `range` clamped to `scope`
+    const lineStartOffset = Math.max(scope.from, lineStart(text, range.from));
+    const newlineIndex = text.indexOf("\n", range.from);
+    const lineEndOffset = Math.min(scope.to, newlineIndex === -1 ? text.length : newlineIndex);
+    if (lineStartOffset >= lineEndOffset)
         return ranges;
-    for (const match of scopeText.matchAll(OBSIDIAN_TAG_PATTERN)) {
+    const lineSlice = text.slice(lineStartOffset, lineEndOffset);
+    if (!lineSlice.includes("#"))
+        return ranges;
+    for (const match of lineSlice.matchAll(OBSIDIAN_TAG_PATTERN)) {
         const tagBody = match[1];
         if (!TAG_HAS_NON_DIGIT.test(tagBody))
             continue;
-        const absStart = scope.from + (match.index ?? 0);
+        const absStart = lineStartOffset + (match.index ?? 0);
         const absEnd = absStart + match[0].length;
         if (range.from < absStart || range.to > absEnd)
             continue;
@@ -2613,16 +2644,11 @@ function addObsidianTagRanges(text, scope, range, skippedSpans = []) {
             continue;
         if (isInsideSkippedSpans(absStart, absEnd, skippedSpans))
             continue;
-        if (absStart > 0) {
-            const prevCodePoint = getCodePointBefore(text, absStart);
-            if (isWord(prevCodePoint) ||
-                prevCodePoint === "#" ||
-                prevCodePoint === "/" ||
-                prevCodePoint === "&") {
-                continue;
-            }
+        // Per Obsidian tag rules, `#` must appear at start of document/line or immediately after whitespace
+        if (absStart > 0 && !isWhitespace(getCodePointBefore(text, absStart))) {
+            continue;
         }
-        // Do not stop mid-tag if immediately followed by another `/` + tag char or word char
+        // Do not match if immediately followed by `#` (e.g. `#foo#bar`)
         if (absEnd < text.length && text[absEnd] === "#")
             continue;
         ranges.push({ from: absStart, to: absEnd });
@@ -2646,13 +2672,12 @@ function getObsidianCommentInnerRange(text, openEnd, closeStart, isMultiline) {
     else if (lead < to && text[lead] === "\n") {
         from = lead + 1;
     }
+    // Keep `\r` before `\n` on CRLF lines so innerRange.to aligns with lines[last].end / getCodeLineRange
     let trail = to;
     while (trail > from && isInlineWhitespace(text[trail - 1]))
         trail -= 1;
     if (trail > from && text[trail - 1] === "\n") {
         to = trail - 1;
-        if (to > from && text[to - 1] === "\r")
-            to -= 1;
     }
     if (from >= to)
         return null;
@@ -2679,8 +2704,19 @@ function parseObsidianCommentsInMaskedText(text, maskedText, startOffset, endOff
             const closeEnd = pos + 2;
             const isMultiline = text.slice(open + 2, pos).includes("\n");
             const innerRange = getObsidianCommentInnerRange(text, open + 2, pos, isMultiline);
+            let outerFrom = open;
+            if (isMultiline) {
+                // If opening `%%` is on a standalone indented delimiter line, anchor outerFrom to line start
+                // (consistent with FenceContext.range) so expanding from `  %%` reaches the full comment block.
+                const openLineStartOffset = lineStart(text, open);
+                const openNewline = text.indexOf("\n", open + 2);
+                const openLineEndOffset = openNewline === -1 ? text.length : openNewline;
+                if (/^[ \t]*%%[ \t]*\r?$/u.test(text.slice(openLineStartOffset, openLineEndOffset))) {
+                    outerFrom = openLineStartOffset;
+                }
+            }
             comments.push({
-                from: open,
+                from: outerFrom,
                 to: closeEnd,
                 innerRange,
                 isMultiline
@@ -2874,23 +2910,46 @@ function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true,
             ? getOverlappingSpans(documentInlineCodeSpans, scope)
             : findInlineCodeSpansInScope(text, scope)
         : [];
-    const ranges = addAsymmetricPairRanges(text, scope, range, inlineCodeSpans, includeInlineCode);
-    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, inlineCodeSpans, skipListMarker));
-    if (includeInlineCode) {
-        ranges.push(...addObsidianTagRanges(text, scope, range, inlineCodeSpans));
-        // Single-line Obsidian comments `%%...%%` participate with inline pairs innermost-first
-        const comments = documentObsidianComments
-            ? documentObsidianComments.filter((comment) => !comment.isMultiline && comment.to > scope.from && comment.from < scope.to)
+    const overlappingComments = includeInlineCode
+        ? documentObsidianComments
+            ? getOverlappingSpans(documentObsidianComments, scope)
             : text.slice(scope.from, scope.to).includes("%%")
-                ? parseObsidianCommentsInMaskedText(text, maskRanges(text, inlineCodeSpans), scope.from, scope.to).filter((comment) => !comment.isMultiline)
-                : [];
-        for (const comment of comments) {
-            if (comment.innerRange && rangeContains(comment.innerRange, range)) {
-                ranges.push(comment.innerRange);
+                ? parseObsidianCommentsInMaskedText(text, maskRanges(text, inlineCodeSpans), scope.from, scope.to)
+                : []
+        : [];
+    // Isolate unmatched delimiters inside Obsidian comments from surrounding prose pairs/links/emphasis
+    const outerSkippedSpans = overlappingComments.length > 0
+        ? mergeSortedRanges([...inlineCodeSpans, ...overlappingComments])
+        : inlineCodeSpans;
+    const tagExcludedSpans = [];
+    const ranges = addAsymmetricPairRanges(text, scope, range, outerSkippedSpans, includeInlineCode, includeInlineCode ? tagExcludedSpans : undefined);
+    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, outerSkippedSpans, skipListMarker));
+    if (includeInlineCode) {
+        const allTagSkipped = tagExcludedSpans.length > 0
+            ? mergeSortedRanges([...outerSkippedSpans, ...tagExcludedSpans])
+            : outerSkippedSpans;
+        ranges.push(...addObsidianTagRanges(text, scope, range, allTagSkipped));
+        for (const comment of overlappingComments) {
+            if (!comment.isMultiline) {
+                if (comment.innerRange && rangeContains(comment.innerRange, range)) {
+                    ranges.push(comment.innerRange);
+                }
+                const outer = { from: comment.from, to: comment.to };
+                if (rangeContains(outer, range))
+                    ranges.push(outer);
             }
-            const outer = { from: comment.from, to: comment.to };
-            if (rangeContains(outer, range))
-                ranges.push(outer);
+        }
+        // If selection lies inside an Obsidian comment's innerRange, allow local inline expansion
+        // scoped to the intersection of `scope` and `comment.innerRange`.
+        const containingComment = overlappingComments.find((comment) => comment.innerRange !== null && rangeContains(comment.innerRange, range));
+        if (containingComment?.innerRange) {
+            const localScope = {
+                from: Math.max(scope.from, containingComment.innerRange.from),
+                to: Math.min(scope.to, containingComment.innerRange.to)
+            };
+            if (localScope.from < localScope.to) {
+                ranges.push(...addSurroundingPairRanges(text, range, true, localScope, false, true, documentInlineCodeSpans, []));
+            }
         }
     }
     for (const span of inlineCodeSpans) {
@@ -3174,7 +3233,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             ? getListExpansionRanges(context, listStructure, current, rules)
             : [];
         if (listRanges.some((range) => rangeContains(range, current))) {
-            candidates.push(...listRanges);
+            candidates.push(...(multilineCommentRanges.length > 0
+                ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+                : listRanges));
         }
         else if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
@@ -3199,7 +3260,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                     candidates.push(expandWordRun(text, current, context.lineGraphemes));
                 }
             }
-            candidates.push(...listRanges);
+            candidates.push(...(multilineCommentRanges.length > 0
+                ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+                : listRanges));
         }
         else {
             if (rules.pairs && current.from !== current.to) {
