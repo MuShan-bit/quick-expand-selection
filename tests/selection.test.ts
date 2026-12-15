@@ -754,6 +754,7 @@ test("handles CSS preprocessor url( //...) spacing, Pandoc fence attributes, and
     "{.lineAnchors .python}",
     "{.language-python}",
     '{title="fn() { return 1; }" .python}',
+    '{title ="fn() { return 1; }" .python}',
     "python {linenos=true}"
   ]) {
     const doc = `\`\`\`${pythonInfo}\nx = 1 # unmatched (\ny = fn(arg)\n\`\`\``;

@@ -40,15 +40,6 @@ function scanPandocAttributeTokens(trimmed: string): string[] {
     while (cursor < trimmed.length && /[\s,]/u.test(trimmed[cursor])) cursor += 1;
     if (cursor >= trimmed.length || trimmed[cursor] === "}") break;
 
-    if (trimmed[cursor] === "=") {
-      // Standalone `=` or raw attribute token like `=html`
-      const start = cursor;
-      cursor += 1;
-      while (cursor < trimmed.length && !/[\s,}]/u.test(trimmed[cursor])) cursor += 1;
-      rawTokens.push(trimmed.slice(start, cursor));
-      continue;
-    }
-
     const start = cursor;
     let inQuote: "\"" | "'" | null = null;
     while (cursor < trimmed.length) {
