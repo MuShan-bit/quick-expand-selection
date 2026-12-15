@@ -1,9 +1,11 @@
+import type { SelectionRules } from "./selection";
+
 export interface LocaleStrings {
   commands: {
     expandSelection: string;
     shrinkSelection: string;
   };
-  rules: Record<"whitespace" | "punctuation" | "line" | "list" | "code" | "latex" | "heading", { name: string; description: string }>;
+  rules: Record<keyof SelectionRules, { name: string; description: string }>;
   settings: {
     heading: string;
     descriptionName: string;
@@ -25,7 +27,8 @@ const en: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "Whitespace", description: "Treat consecutive spaces, line breaks, and tabs as expansion boundaries." },
-    punctuation: { name: "Punctuation and symbols", description: "Treat Markdown markers, punctuation, and symbols as expansion boundaries." },
+    punctuation: { name: "Punctuation and symbols", description: "Treat adjacent punctuation and symbols as intermediate expansion boundaries." },
+    pairs: { name: "Pairs and inline syntax", description: "Expand inner-then-outer across paired brackets, quotes, wikilinks, and Markdown inline formatting." },
     line: { name: "Paragraphs and lines", description: "Expand to the current line, then to consecutive paragraphs." },
     list: { name: "List hierarchy", description: "Within a list, expand through list-item content and then the current list block." },
     code: { name: "Code blocks", description: "Use IDE-style expansion inside fenced code blocks, including the whole code block." },
@@ -53,7 +56,8 @@ const zhCn: LocaleStrings = {
   },
   rules: {
     whitespace: { name: "空白字符", description: "将连续空格、换行和制表符作为扩选边界。" },
-    punctuation: { name: "标点和符号", description: "将 Markdown 标记、标点和符号作为扩选边界。" },
+    punctuation: { name: "标点和符号", description: "将相邻标点与符号作为中间扩选边界。" },
+    pairs: { name: "成对符号与行内语法", description: "由内到外扩选成对括号、引号、双链及 Markdown 行内格式。" },
     line: { name: "段落和整行", description: "扩选到当前行，再扩选到连续的段落。" },
     list: { name: "列表层级", description: "在列表中依次扩选列表项内容、当前列表块。" },
     code: { name: "代码段", description: "在 fenced code block 内按 IDE 风格扩选，并支持整个代码段。" },
@@ -74,7 +78,76 @@ const zhCn: LocaleStrings = {
   }
 };
 
+const zhTw: LocaleStrings = {
+  commands: {
+    expandSelection: "擴大選取文字",
+    shrinkSelection: "縮小選取文字"
+  },
+  rules: {
+    whitespace: { name: "空白字元", description: "將連續空格、換行與定位字元作為擴大選取邊界。" },
+    punctuation: { name: "標點與符號", description: "將相鄰標點與符號作為中間擴大選取邊界。" },
+    pairs: { name: "成對符號與行內語法", description: "由內到外擴大選取成對括號、引號、雙向連結與 Markdown 行內格式。" },
+    line: { name: "段落與整行", description: "先擴大選取到目前這一行，再擴大到連續段落。" },
+    list: { name: "清單層級", description: "在清單中依序擴大選取清單項目內容與目前清單區塊。" },
+    code: { name: "程式碼區塊", description: "在圍欄程式碼區塊內依 IDE 風格擴大選取，並支援整個程式碼區塊。" },
+    latex: { name: "LaTeX", description: "辨識行內數學公式、\\(...\\)、\\[...\\] 與 $...$。" },
+    heading: { name: "標題層級", description: "在標題中先選取目前標題，再擴大到該標題的內容區域。" }
+  },
+  settings: {
+    heading: "擴大選取規則",
+    descriptionName: "說明",
+    description: "擴大選取與縮小選取命令會出現在 Obsidian 的快速鍵設定中。下方規則會影響擴大選取順序。",
+    aliases: ["擴大選取規則", "選取範圍"],
+    resetHistory: "重設擴大選取紀錄",
+    resetHistoryDescription: "清除目前編輯器中的擴大選取層級紀錄。",
+    resetButton: "重設"
+  },
+  notices: {
+    expansionHistoryReset: "已重設擴大選取紀錄。"
+  }
+};
+
+const SIMPLIFIED_CHINESE_REGIONS = new Set(["cn", "sg", "my"]);
+const TRADITIONAL_CHINESE_REGIONS = new Set(["tw", "hk", "mo"]);
+
 export function getLocaleStringsForLanguage(rawLanguage: string): LocaleStrings {
-  const language = rawLanguage.toLowerCase().replace(/_/g, "-");
-  return language === "zh" ? zhCn : en;
+  const normalized = (typeof rawLanguage === "string" ? rawLanguage : "").trim().toLowerCase().replace(/_/g, "-");
+  if (!normalized) {
+    return en;
+  }
+
+  const [primary, ...rest] = normalized.split("-").filter(Boolean);
+  if (primary !== "zh") {
+    return en;
+  }
+
+  // Stop before BCP-47 singleton extension / private-use subtags (e.g. "-u-", "-x-").
+  const coreSubtags: string[] = [];
+  for (const subtag of rest) {
+    if (subtag.length === 1) {
+      break;
+    }
+    coreSubtags.push(subtag);
+  }
+
+  if (coreSubtags.length === 0) {
+    return zhCn;
+  }
+
+  // Explicit BCP-47 script subtag takes precedence over region subtag.
+  if (coreSubtags.includes("hant")) {
+    return zhTw;
+  }
+  if (coreSubtags.includes("hans")) {
+    return zhCn;
+  }
+
+  if (coreSubtags.some((subtag) => TRADITIONAL_CHINESE_REGIONS.has(subtag))) {
+    return zhTw;
+  }
+  if (coreSubtags.some((subtag) => SIMPLIFIED_CHINESE_REGIONS.has(subtag))) {
+    return zhCn;
+  }
+
+  return en;
 }

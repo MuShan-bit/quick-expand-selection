@@ -11,6 +11,7 @@ export interface TextRange {
 export interface SelectionRules {
   whitespace: boolean;
   punctuation: boolean;
+  pairs: boolean;
   line: boolean;
   list: boolean;
   code: boolean;
@@ -26,6 +27,7 @@ export interface SelectionState {
 const DEFAULT_RULES: SelectionRules = {
   whitespace: true,
   punctuation: true,
+  pairs: true,
   line: true,
   list: true,
   code: true,
@@ -38,7 +40,7 @@ const WHITESPACE = /\s/u;
 const WORD_START = /^[\p{L}\p{M}\p{N}_]/u;
 const EMOJI_MARK = /[\uFE0F\u20E3]/u;
 const CJK = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u;
-const LIST_MARKER = /^(\s*)(?:(?:[-+*]|\d+[.)])\s+)/u;
+const LIST_MARKER = /^([ \t]*)(?:([-+*])|\d+([.)]))[ \t]+(?:\[[^\[\]\r\n]\][ \t]+)?/u;
 const INTERRUPTING_LIST_MARKER = /^\s*(?:[-+*]|1[.)])\s+\S/u;
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
@@ -46,8 +48,12 @@ const FRONTMATTER_OPEN = /^---\s*$/u;
 const FRONTMATTER_CLOSE = /^(?:---|\.\.\.)\s*$/u;
 const ATX_HEADING_LINE = /^\s{0,3}(#{1,6})(?:\s+|$)/u;
 const BLOCKQUOTE_PREFIX = /^\s{0,3}>[ \t]?/u;
+const THEMATIC_BREAK_LINE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})\r?$/u;
 const THEMATIC_OR_SETEXT_LINE = /^\s{0,3}(?:=+\s*|-+\s*|(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/u;
+const TAB_STOP = 4;
 const LATEX_ENV_TOKEN = /\\(?:begin\{([^}\r\n]+)\}|end\{([^}\r\n]+)\}|\[|\])/gu;
+const LATEX_INLINE_PATTERN =
+  /(?<![\\$])\$\$(?:[^\\$]|\\[\s\S]|\$(?!\$))*?\$\$(?!\$)|(?<!\\)\\\((?:[^\\]|\\[^)])*?\\\)|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
 
 interface TextSegment {
   segment: string;
@@ -59,7 +65,7 @@ interface SegmenterLike {
   segment(input: string): Iterable<TextSegment>;
 }
 
-interface GraphemeRange {
+export interface GraphemeRange {
   from: number;
   to: number;
   segment: string;
@@ -221,7 +227,28 @@ function lineEnd(text: string, offset: number): number {
   return end === -1 ? text.length : end;
 }
 
-function lineNumberAt(text: string, offset: number): number {
+function lineNumberAtLines(lines: readonly LineInfo[], offset: number): number {
+  if (lines.length <= 1 || offset <= 0) return 0;
+  let low = 0;
+  let high = lines.length - 1;
+  if (offset >= lines[high].start) return high;
+
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const line = lines[mid];
+    if (offset < line.start) {
+      high = mid - 1;
+    } else if (offset > line.end) {
+      low = mid + 1;
+    } else {
+      return mid;
+    }
+  }
+  return clamp(low, 0, lines.length - 1);
+}
+
+function lineNumberAt(text: string, offset: number, lines?: readonly LineInfo[]): number {
+  if (lines) return lineNumberAtLines(lines, offset);
   let line = 0;
   for (let index = 0; index < offset; index += 1) {
     if (text[index] === "\n") line += 1;
@@ -229,13 +256,13 @@ function lineNumberAt(text: string, offset: number): number {
   return line;
 }
 
-interface LineInfo {
+export interface LineInfo {
   start: number;
   end: number;
   text: string;
 }
 
-function getLines(text: string): LineInfo[] {
+export function getLines(text: string): LineInfo[] {
   const lines: LineInfo[] = [];
   let start = 0;
 
@@ -258,7 +285,7 @@ function trimOuterWhitespace(text: string, range: TextRange): TextRange {
   return { from, to };
 }
 
-interface FenceContext {
+export interface FenceContext {
   range: TextRange;
   contentRange: TextRange | null;
   startLine: number;
@@ -266,26 +293,36 @@ interface FenceContext {
   language: string;
 }
 
-interface FrontmatterContext {
+export interface FrontmatterContext {
   range: TextRange;
   bodyRange: TextRange | null;
   endLine: number;
 }
 
-interface InlineCodeSpan {
+export interface InlineCodeSpan {
   from: number;
   to: number;
   contentFrom: number;
   contentTo: number;
 }
 
-interface DocumentContext {
-  text: string;
-  lines: LineInfo[];
-  fences: FenceContext[];
-  frontmatter: FrontmatterContext | null;
-  inlineCodeSpans: InlineCodeSpan[];
-  lineGraphemes: Map<number, GraphemeRange[]>;
+export interface HeadingContext {
+  line: number;
+  level: number;
+  range: TextRange;
+  parentIndex: number;
+}
+
+export interface DocumentContext {
+  readonly text: string;
+  readonly lines: LineInfo[];
+  readonly fences: FenceContext[];
+  readonly frontmatter: FrontmatterContext | null;
+  inlineCodeSpans?: InlineCodeSpan[];
+  latexRanges?: TextRange[];
+  headings?: HeadingContext[];
+  listStructure?: ListStructure;
+  readonly lineGraphemes: Map<number, GraphemeRange[]>;
 }
 
 function parseFrontmatter(lines: LineInfo[], textLength: number): FrontmatterContext | null {
@@ -374,24 +411,48 @@ function parseFenceContexts(lines: LineInfo[], textLength: number): FenceContext
   return contexts;
 }
 
-function createDocumentContext(text: string): DocumentContext {
+export function createDocumentContext(text: string): DocumentContext {
   const lines = getLines(text);
   const fences = parseFenceContexts(lines, text.length);
   const frontmatter = parseFrontmatter(lines, text.length);
-  const inlineCodeSpans = parseDocumentInlineCodeSpans(text, lines, fences, frontmatter);
-  return { text, lines, fences, frontmatter, inlineCodeSpans, lineGraphemes: new Map() };
+  return { text, lines, fences, frontmatter, lineGraphemes: new Map() };
 }
 
 function isLineInsideFrontmatter(frontmatter: FrontmatterContext | null, lineIndex: number): boolean {
   return frontmatter !== null && lineIndex <= frontmatter.endLine;
 }
 
-function isLineInsideFence(fences: FenceContext[], lineIndex: number): boolean {
-  return fences.some((fence) => lineIndex >= fence.startLine && lineIndex <= fence.endLine);
+function isLineInsideFence(fences: readonly FenceContext[], lineIndex: number): boolean {
+  let low = 0;
+  let high = fences.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const fence = fences[mid];
+    if (lineIndex < fence.startLine) {
+      high = mid - 1;
+    } else if (lineIndex > fence.endLine) {
+      low = mid + 1;
+    } else {
+      return true;
+    }
+  }
+  return false;
 }
 
 function rangeOverlapsFence(fences: readonly FenceContext[], target: TextRange): boolean {
-  return fences.some((fence) => target.from < fence.range.to && target.to > fence.range.from);
+  let low = 0;
+  let high = fences.length - 1;
+  let candidateIndex = fences.length;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (fences[mid].range.to > target.from) {
+      candidateIndex = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+  return candidateIndex < fences.length && target.to > fences[candidateIndex].range.from;
 }
 
 function maskRanges(text: string, ranges: readonly TextRange[]): string {
@@ -422,31 +483,27 @@ function maskRanges(text: string, ranges: readonly TextRange[]): string {
 // whereas backslashes inside inline code spans are literal and do not escape closing backticks.
 function findInlineCodeSpansInRange(text: string, start: number, end: number): InlineCodeSpan[] {
   const spans: InlineCodeSpan[] = [];
-  let index = start;
+  let index = text.indexOf("`", start);
 
-  while (index < end) {
-    if (text[index] !== "`" || isEscaped(text, index)) {
-      index += 1;
+  while (index !== -1 && index < end) {
+    if (isEscaped(text, index)) {
+      index = text.indexOf("`", index + 1);
       continue;
     }
 
     let ticks = 1;
     while (index + ticks < end && text[index + ticks] === "`") ticks += 1;
 
-    let search = index + ticks;
+    let search = text.indexOf("`", index + ticks);
     let close = -1;
-    while (search <= end - ticks) {
-      if (text[search] !== "`") {
-        search += 1;
-        continue;
-      }
+    while (search !== -1 && search <= end - ticks) {
       let closeTicks = 1;
       while (search + closeTicks < end && text[search + closeTicks] === "`") closeTicks += 1;
       if (closeTicks === ticks) {
         close = search;
         break;
       }
-      search += closeTicks;
+      search = text.indexOf("`", search + closeTicks);
     }
 
     if (close !== -1) {
@@ -456,11 +513,11 @@ function findInlineCodeSpansInRange(text: string, start: number, end: number): I
         contentFrom: index + ticks,
         contentTo: close
       });
-      index = close + ticks;
+      index = text.indexOf("`", close + ticks);
       continue;
     }
 
-    index += ticks;
+    index = text.indexOf("`", index + ticks);
   }
 
   return spans;
@@ -580,11 +637,24 @@ function parseDocumentInlineCodeSpans(
   fences: FenceContext[],
   frontmatter: FrontmatterContext | null
 ): InlineCodeSpan[] {
+  if (!text.includes("`")) return [];
   return collectInlineCodeSpans(
     text,
     lines,
     (index) => isLineInsideFence(fences, index) || isLineInsideFrontmatter(frontmatter, index)
   );
+}
+
+function getDocumentInlineCodeSpans(context: DocumentContext): InlineCodeSpan[] {
+  if (!context.inlineCodeSpans) {
+    context.inlineCodeSpans = parseDocumentInlineCodeSpans(
+      context.text,
+      context.lines,
+      context.fences,
+      context.frontmatter
+    );
+  }
+  return context.inlineCodeSpans;
 }
 
 interface LatexStackEntry {
@@ -628,29 +698,32 @@ function getLatexInnerRange(text: string, openEnd: number, closeStart: number): 
   return null;
 }
 
-function pushLatexPair(
+function pushLatexRanges(
   ranges: TextRange[],
   text: string,
   openStart: number,
   openEnd: number,
   closeStart: number,
-  closeEnd: number,
-  target: TextRange
+  closeEnd: number
 ): void {
   const outer = { from: openStart, to: closeEnd };
-  if (!rangeContains(outer, target)) return;
-
   const inner = getLatexInnerRange(text, openEnd, closeStart);
-  if (inner && rangeContains(inner, target)) {
+  if (inner) {
     ranges.push(inner);
   }
   ranges.push(outer);
 }
 
-function parseLatexRanges(context: DocumentContext, target: TextRange): TextRange[] {
-  const { text, lines, fences, inlineCodeSpans } = context;
+function parseAllLatexRanges(context: DocumentContext): TextRange[] {
+  const { text, lines, fences } = context;
+  const hasDollar = text.includes("$");
+  const hasBackslash = text.includes("\\");
+  if (!hasDollar && !hasBackslash) {
+    return [];
+  }
+
+  const inlineCodeSpans = getDocumentInlineCodeSpans(context);
   const ranges: TextRange[] = [];
-  const stack: LatexStackEntry[] = [];
 
   // Mask fenced code blocks and inline code spans to spaces so `$` / `$$` /
   // `\[` / `\begin{...}` inside code cannot act as LaTeX delimiters. Only reject
@@ -662,80 +735,169 @@ function parseLatexRanges(context: DocumentContext, target: TextRange): TextRang
   ];
   const maskedText = maskRanges(text, excludedRanges);
 
-  for (let index = 0; index < lines.length; index += 1) {
-    if (isLineInsideFence(fences, index)) continue;
-    const line = lines[index];
-    const maskedLine = maskedText.slice(line.start, line.end);
+  if (hasBackslash) {
+    const stack: LatexStackEntry[] = [];
+    let fenceCursor = 0;
 
-    for (const tokenMatch of maskedLine.matchAll(LATEX_ENV_TOKEN)) {
-      const tokenStart = line.start + (tokenMatch.index ?? 0);
-      if (isEscaped(text, tokenStart)) continue;
-      const tokenEnd = tokenStart + tokenMatch[0].length;
-      const beginEnv = tokenMatch[1];
-      const endEnv = tokenMatch[2];
-
-      if (beginEnv !== undefined || tokenMatch[0] === "\\[") {
-        stack.push({
-          openStart: tokenStart,
-          openEnd: tokenEnd,
-          environment: beginEnv ?? null
-        });
-        continue;
+    for (let index = 0; index < lines.length; index += 1) {
+      while (fenceCursor < fences.length && fences[fenceCursor].endLine < index) {
+        fenceCursor += 1;
       }
+      if (fenceCursor < fences.length && index >= fences[fenceCursor].startLine) continue;
 
-      const targetEnvironment = endEnv ?? null;
-      for (let stackIndex = stack.length - 1; stackIndex >= 0; stackIndex -= 1) {
-        if (stack[stackIndex].environment !== targetEnvironment) continue;
-        const opening = stack[stackIndex];
-        stack.length = stackIndex;
-        const outer = { from: opening.openStart, to: tokenEnd };
-        if (!rangeOverlapsFence(fences, outer)) {
-          pushLatexPair(ranges, text, opening.openStart, opening.openEnd, tokenStart, tokenEnd, target);
+      const line = lines[index];
+      const maskedLine = maskedText.slice(line.start, line.end);
+      if (!maskedLine.includes("\\")) continue;
+
+      for (const tokenMatch of maskedLine.matchAll(LATEX_ENV_TOKEN)) {
+        const tokenStart = line.start + (tokenMatch.index ?? 0);
+        if (isEscaped(text, tokenStart)) continue;
+        const tokenEnd = tokenStart + tokenMatch[0].length;
+        const beginEnv = tokenMatch[1];
+        const endEnv = tokenMatch[2];
+
+        if (beginEnv !== undefined || tokenMatch[0] === "\\[") {
+          stack.push({
+            openStart: tokenStart,
+            openEnd: tokenEnd,
+            environment: beginEnv ?? null
+          });
+          continue;
         }
-        break;
+
+        const targetEnvironment = endEnv ?? null;
+        for (let stackIndex = stack.length - 1; stackIndex >= 0; stackIndex -= 1) {
+          if (stack[stackIndex].environment !== targetEnvironment) continue;
+          const opening = stack[stackIndex];
+          stack.length = stackIndex;
+          const outer = { from: opening.openStart, to: tokenEnd };
+          if (!rangeOverlapsFence(fences, outer)) {
+            pushLatexRanges(ranges, text, opening.openStart, opening.openEnd, tokenStart, tokenEnd);
+          }
+          break;
+        }
+      }
+    }
+
+    while (stack.length > 0) {
+      const opening = stack.pop();
+      if (!opening) continue;
+      const outer = { from: opening.openStart, to: text.length };
+      if (!rangeOverlapsFence(fences, outer)) {
+        pushLatexRanges(ranges, text, opening.openStart, opening.openEnd, text.length, text.length);
       }
     }
   }
 
-  while (stack.length > 0) {
-    const opening = stack.pop();
-    if (!opening) continue;
-    const outer = { from: opening.openStart, to: text.length };
-    if (!rangeOverlapsFence(fences, outer)) {
-      pushLatexPair(ranges, text, opening.openStart, opening.openEnd, text.length, text.length, target);
+  if (maskedText.includes("$") || maskedText.includes("\\(")) {
+    for (const match of maskedText.matchAll(LATEX_INLINE_PATTERN)) {
+      const matched = match[0];
+      const from = match.index ?? 0;
+      const to = from + matched.length;
+      const candidate = { from, to };
+      if (rangeOverlapsFence(fences, candidate)) continue;
+      const delimiterLength = matched.startsWith("$$") || matched.startsWith("\\(") ? 2 : 1;
+      pushLatexRanges(ranges, text, from, from + delimiterLength, to - delimiterLength, to);
     }
-  }
-
-  const inlinePattern =
-    /(?<![\\$])\$\$(?:[^\\$]|\\[\s\S]|\$(?!\$))*?\$\$(?!\$)|(?<!\\)\\\((?:[^\\]|\\[^)])*?\\\)|(?<![\\$])\$(?!\$|\s)(?:[^$\n\\]|\\.)*?(?<!\s|\\)\$(?!\$|\d)/gu;
-  for (const match of maskedText.matchAll(inlinePattern)) {
-    const matched = match[0];
-    const from = match.index ?? 0;
-    const to = from + matched.length;
-    const candidate = { from, to };
-    if (rangeOverlapsFence(fences, candidate)) continue;
-    const delimiterLength = matched.startsWith("$$") || matched.startsWith("\\(") ? 2 : 1;
-    pushLatexPair(ranges, text, from, from + delimiterLength, to - delimiterLength, to, target);
   }
 
   return sortRangesInnermostFirst(ranges);
 }
 
+function getDocumentLatexRanges(context: DocumentContext): TextRange[] {
+  if (!context.latexRanges) {
+    context.latexRanges = parseAllLatexRanges(context);
+  }
+  return context.latexRanges;
+}
+
 function findContainingLatexRanges(context: DocumentContext, range: TextRange): TextRange[] {
-  return parseLatexRanges(context, range);
+  const allRanges = getDocumentLatexRanges(context);
+  if (allRanges.length === 0) return [];
+  const containing: TextRange[] = [];
+  for (const candidate of allRanges) {
+    if (rangeContains(candidate, range)) {
+      containing.push(candidate);
+    }
+  }
+  return containing;
 }
 
 function findContainingFenceContext(context: DocumentContext, range: TextRange): FenceContext | null {
-  return context.fences.find((fence) => rangeContains(fence.range, range)) ?? null;
+  const { fences } = context;
+  let low = 0;
+  let high = fences.length - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const fence = fences[mid];
+    if (range.from < fence.range.from) {
+      high = mid - 1;
+    } else if (range.from > fence.range.to) {
+      low = mid + 1;
+    } else {
+      return rangeContains(fence.range, range) ? fence : null;
+    }
+  }
+  return null;
 }
 
-function getListInfo(lineText: string): { indent: number; markerStart: number; contentStart: number } | null {
-  const match = lineText.match(LIST_MARKER);
+interface ListMarkerInfo {
+  indentWidth: number;
+  markerStart: number;
+  contentStart: number;
+  markerType: string;
+}
+
+export interface ListItemNode {
+  index: number;
+  startLine: number;
+  ownEndLine: number;
+  lastOwnLine: number;
+  hasChildList: boolean;
+  indentWidth: number;
+  markerStart: number;
+  contentStart: number;
+  blockIndex: number;
+  parentItemIndex: number | null;
+}
+
+export interface ListBlockNode {
+  index: number;
+  indentWidth: number;
+  markerType: string;
+  startLine: number;
+  endLine: number;
+  parentItemIndex: number | null;
+}
+
+export interface ListStructure {
+  items: ListItemNode[];
+  blocks: ListBlockNode[];
+  lineToItemIndex: Array<number | null>;
+}
+
+function getVisualIndentWidth(whitespace: string): number {
+  let column = 0;
+  for (let index = 0; index < whitespace.length; index += 1) {
+    if (whitespace[index] === "\t") {
+      column += TAB_STOP - (column % TAB_STOP);
+    } else {
+      column += 1;
+    }
+  }
+  return column;
+}
+
+function getListInfo(lineText: string): ListMarkerInfo | null {
+  const normalized = lineText.endsWith("\r") ? lineText.slice(0, -1) : lineText;
+  if (THEMATIC_BREAK_LINE.test(normalized)) return null;
+  const match = normalized.match(LIST_MARKER);
   if (!match) return null;
   return {
-    indent: match[1].length,
+    indentWidth: getVisualIndentWidth(match[1]),
     markerStart: match[1].length,
-    contentStart: match[0].length
+    contentStart: match[0].length,
+    markerType: match[2] ?? match[3] ?? ""
   };
 }
 
@@ -743,25 +905,134 @@ function isBlankLine(text: string): boolean {
   return /^\s*$/u.test(text);
 }
 
-function listBlockForLine(lines: ReturnType<typeof getLines>, index: number, indent: number): TextRange | null {
-  const current = getListInfo(lines[index]?.text ?? "");
-  if (!current || current.indent !== indent) return null;
+function getLineContentEnd(line: LineInfo): number {
+  return line.text.endsWith("\r") ? line.end - 1 : line.end;
+}
 
-  let first = index;
-  let last = index;
-  while (first > 0) {
-    const previous = getListInfo(lines[first - 1].text);
-    if (!previous || previous.indent < indent || isBlankLine(lines[first - 1].text)) break;
-    first -= 1;
-  }
-  while (last + 1 < lines.length) {
-    const nextText = lines[last + 1].text;
-    const next = getListInfo(nextText);
-    if (isBlankLine(nextText) || !next || next.indent < indent) break;
-    last += 1;
+function parseListStructure(context: DocumentContext): ListStructure {
+  const { lines, fences, frontmatter } = context;
+  const items: ListItemNode[] = [];
+  const blocks: ListBlockNode[] = [];
+  const lineToItemIndex: Array<number | null> = new Array(lines.length).fill(null);
+  const stack: Array<{ blockIndex: number; itemIndex: number }> = [];
+
+  const extendAncestors = (lineIndex: number): void => {
+    for (let stackIndex = 0; stackIndex < stack.length; stackIndex += 1) {
+      const frame = stack[stackIndex];
+      blocks[frame.blockIndex].endLine = lineIndex;
+    }
+  };
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const rawText = lines[lineIndex].text;
+    const lineText = rawText.endsWith("\r") ? rawText.slice(0, -1) : rawText;
+
+    if (
+      isLineInsideFence(fences, lineIndex) ||
+      isLineInsideFrontmatter(frontmatter, lineIndex) ||
+      headingLevelAt(context, lineIndex) !== null ||
+      THEMATIC_BREAK_LINE.test(lineText)
+    ) {
+      stack.length = 0;
+      continue;
+    }
+
+    if (isBlankLine(lineText)) {
+      continue;
+    }
+
+    const marker = getListInfo(lineText);
+    if (marker) {
+      while (stack.length > 0 && blocks[stack[stack.length - 1].blockIndex].indentWidth > marker.indentWidth) {
+        stack.pop();
+      }
+
+      let blockIndex: number;
+      let parentItemIndex: number | null;
+
+      if (
+        stack.length > 0 &&
+        blocks[stack[stack.length - 1].blockIndex].indentWidth === marker.indentWidth
+      ) {
+        const topFrame = stack[stack.length - 1];
+        const topBlock = blocks[topFrame.blockIndex];
+        parentItemIndex = topBlock.parentItemIndex;
+        stack.pop();
+        if (topBlock.markerType === marker.markerType) {
+          blockIndex = topFrame.blockIndex;
+        } else {
+          blockIndex = blocks.length;
+          blocks.push({
+            index: blockIndex,
+            indentWidth: marker.indentWidth,
+            markerType: marker.markerType,
+            startLine: lineIndex,
+            endLine: lineIndex,
+            parentItemIndex
+          });
+        }
+      } else {
+        parentItemIndex = stack.length > 0 ? stack[stack.length - 1].itemIndex : null;
+        if (parentItemIndex !== null) {
+          items[parentItemIndex].hasChildList = true;
+        }
+        blockIndex = blocks.length;
+        blocks.push({
+          index: blockIndex,
+          indentWidth: marker.indentWidth,
+          markerType: marker.markerType,
+          startLine: lineIndex,
+          endLine: lineIndex,
+          parentItemIndex
+        });
+      }
+
+      const itemIndex = items.length;
+      items.push({
+        index: itemIndex,
+        startLine: lineIndex,
+        ownEndLine: lineIndex,
+        lastOwnLine: lineIndex,
+        hasChildList: false,
+        indentWidth: marker.indentWidth,
+        markerStart: marker.markerStart,
+        contentStart: marker.contentStart,
+        blockIndex,
+        parentItemIndex
+      });
+
+      stack.push({ blockIndex, itemIndex });
+      extendAncestors(lineIndex);
+      lineToItemIndex[lineIndex] = itemIndex;
+      continue;
+    }
+
+    const leadingMatch = lineText.match(/^[ \t]*/u);
+    const lineIndentWidth = getVisualIndentWidth(leadingMatch ? leadingMatch[0] : "");
+
+    while (stack.length > 0 && items[stack[stack.length - 1].itemIndex].indentWidth >= lineIndentWidth) {
+      stack.pop();
+    }
+
+    if (stack.length > 0) {
+      const ownerItem = items[stack[stack.length - 1].itemIndex];
+      ownerItem.lastOwnLine = lineIndex;
+      if (!ownerItem.hasChildList) {
+        ownerItem.ownEndLine = lineIndex;
+      }
+      extendAncestors(lineIndex);
+      lineToItemIndex[lineIndex] = ownerItem.index;
+    }
   }
 
-  return { from: lines[first].start, to: lines[last].end };
+  return { items, blocks, lineToItemIndex };
+}
+
+function getDocumentListStructure(context: DocumentContext): ListStructure {
+  if (!context.listStructure) {
+    context.listStructure = parseListStructure(context);
+  }
+  return context.listStructure;
 }
 
 function headingLevelAt(context: DocumentContext, index: number): number | null {
@@ -772,60 +1043,69 @@ function headingLevelAt(context: DocumentContext, index: number): number | null 
   return match ? match[1].length : null;
 }
 
-function headingSectionForLine(context: DocumentContext, index: number): TextRange | null {
-  const level = headingLevelAt(context, index);
-  if (level === null) return null;
+function parseDocumentHeadings(context: DocumentContext): HeadingContext[] {
+  const { lines, fences, frontmatter } = context;
+  const headings: HeadingContext[] = [];
+  const stack: number[] = [];
+  const lastLineEnd = lines.length > 0 ? lines[lines.length - 1].end : 0;
+  let fenceCursor = 0;
 
-  let nextHeading = index + 1;
-  while (nextHeading < context.lines.length) {
-    const nextLevel = headingLevelAt(context, nextHeading);
-    if (nextLevel !== null && nextLevel <= level) break;
-    nextHeading += 1;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (isLineInsideFrontmatter(frontmatter, index)) continue;
+    while (fenceCursor < fences.length && fences[fenceCursor].endLine < index) {
+      fenceCursor += 1;
+    }
+    if (fenceCursor < fences.length && index >= fences[fenceCursor].startLine) continue;
+
+    const line = lines[index];
+    const match = line.text.match(ATX_HEADING_LINE);
+    if (!match) continue;
+
+    const level = match[1].length;
+    const prevLineEnd = index > 0 ? lines[index - 1].end : line.start;
+    while (stack.length > 0 && headings[stack[stack.length - 1]].level >= level) {
+      const closedIndex = stack.pop()!;
+      headings[closedIndex].range = {
+        from: headings[closedIndex].range.from,
+        to: prevLineEnd
+      };
+    }
+
+    const parentIndex = stack.length > 0 ? stack[stack.length - 1] : -1;
+    const headingIndex = headings.length;
+    headings.push({
+      line: index,
+      level,
+      range: { from: line.start, to: lastLineEnd },
+      parentIndex
+    });
+    stack.push(headingIndex);
   }
-  const last = nextHeading < context.lines.length ? nextHeading - 1 : context.lines.length - 1;
-  return { from: context.lines[index].start, to: context.lines[last].end };
+
+  return headings;
 }
 
-function headingHierarchyRanges(context: DocumentContext, index: number): TextRange[] {
-  let headingIndex = index;
-  let level = headingLevelAt(context, headingIndex);
+function getDocumentHeadings(context: DocumentContext): HeadingContext[] {
+  if (!context.headings) {
+    context.headings = parseDocumentHeadings(context);
+  }
+  return context.headings;
+}
 
-  if (level === null) {
-    for (let lineIndex = index - 1; lineIndex >= 0; lineIndex -= 1) {
-      const candidateLevel = headingLevelAt(context, lineIndex);
-      if (candidateLevel !== null) {
-        headingIndex = lineIndex;
-        level = candidateLevel;
-        break;
-      }
+function findHeadingIndexAtOrBefore(headings: readonly HeadingContext[], lineIndex: number): number {
+  let low = 0;
+  let high = headings.length - 1;
+  let result = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (headings[mid].line <= lineIndex) {
+      result = mid;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
     }
   }
-
-  if (level === null) return [];
-  const ranges: TextRange[] = [];
-  const currentSection = headingSectionForLine(context, headingIndex);
-  if (currentSection) ranges.push(currentSection);
-
-  let childIndex = headingIndex;
-  let childLevel = level;
-  while (childIndex > 0) {
-    let parentIndex = childIndex - 1;
-    let parentLevel: number | null = null;
-    while (parentIndex >= 0) {
-      const candidateLevel = headingLevelAt(context, parentIndex);
-      if (candidateLevel !== null && candidateLevel < childLevel) {
-        parentLevel = candidateLevel;
-        break;
-      }
-      parentIndex -= 1;
-    }
-    if (parentIndex < 0 || parentLevel === null) break;
-    const parentSection = headingSectionForLine(context, parentIndex);
-    if (parentSection) ranges.push(parentSection);
-    childIndex = parentIndex;
-    childLevel = parentLevel;
-  }
-  return ranges;
+  return result;
 }
 
 function expandWord(
@@ -1031,9 +1311,9 @@ function isStandaloneBlankLine(context: DocumentContext, lineIndex: number): boo
 function expandParagraph(context: DocumentContext, range: TextRange): TextRange | null {
   const { text, lines } = context;
   if (lines.length === 0) return null;
-  const startLine = lineNumberAt(text, range.from);
+  const startLine = lineNumberAt(text, range.from, lines);
   const endOffset = range.to > range.from ? range.to - 1 : range.from;
-  const endLine = lineNumberAt(text, endOffset);
+  const endLine = lineNumberAt(text, endOffset, lines);
 
   let allBlank = true;
   let hasBoundary = false;
@@ -1052,7 +1332,6 @@ function expandParagraph(context: DocumentContext, range: TextRange): TextRange 
   }
 
   if (hasBoundary) return null;
-
   let first = startLine;
   let last = endLine;
   while (first > 0 && !isParagraphBoundaryLine(context, first - 1)) first -= 1;
@@ -1068,41 +1347,60 @@ function rangeContains(outer: TextRange, inner: TextRange): boolean {
   return outer.from <= inner.from && outer.to >= inner.to;
 }
 
-function getListExpansionRanges(context: DocumentContext, range: TextRange): TextRange[] {
+function getItemEndLineIndex(
+  text: string,
+  item: ListItemNode,
+  range: TextRange,
+  lines?: readonly LineInfo[]
+): number {
+  const endOffset = range.to > range.from ? range.to - 1 : range.from;
+  const endLineIndex = lineNumberAt(text, clamp(endOffset, 0, text.length), lines);
+  return endLineIndex <= item.ownEndLine ? item.ownEndLine : item.lastOwnLine;
+}
+
+function getListExpansionRanges(
+  context: DocumentContext,
+  structure: ListStructure,
+  range: TextRange,
+  rules: SelectionRules
+): TextRange[] {
   const { text, lines } = context;
-  const lineIndex = lineNumberAt(text, clamp(range.from, 0, text.length));
+  const lineIndex = lineNumberAt(text, clamp(range.from, 0, text.length), lines);
+  const itemIndex = structure.lineToItemIndex[lineIndex];
+  if (itemIndex === null || itemIndex === undefined) return [];
+
+  const item = structure.items[itemIndex];
+  const startLine = lines[item.startLine];
   const currentLine = lines[lineIndex];
-  const current = getListInfo(currentLine?.text ?? "");
-  if (!current || !currentLine) return [];
+  if (!startLine || !currentLine) return [];
 
+  const itemEndLineIndex = getItemEndLineIndex(text, item, range, lines);
+  const itemEndLine = lines[itemEndLineIndex];
   const ranges: TextRange[] = [];
-  const contentStart = currentLine.start + current.contentStart;
-  if (contentStart < currentLine.end) {
-    ranges.push({ from: contentStart, to: currentLine.end });
-  }
-  const itemStart = currentLine.start + current.indent;
-  ranges.push({ from: itemStart, to: currentLine.end });
 
-  let indent = current.indent;
-  let itemIndex = lineIndex;
-  while (true) {
-    const block = listBlockForLine(lines, itemIndex, indent);
-    if (block) ranges.push(block);
+  const contentStart = startLine.start + item.contentStart;
+  const hasFirstLineContent = contentStart < getLineContentEnd(startLine);
 
-    let parentIndex = itemIndex - 1;
-    let parentIndent: number | null = null;
-    while (parentIndex >= 0) {
-      const parent = getListInfo(lines[parentIndex].text);
-      if (parent && parent.indent < indent) {
-        parentIndent = parent.indent;
-        break;
-      }
-      if (isBlankLine(lines[parentIndex].text)) break;
-      parentIndex -= 1;
+  if (lineIndex === item.startLine) {
+    if (hasFirstLineContent) {
+      ranges.push({ from: contentStart, to: startLine.end });
     }
-    if (parentIndex < 0 || parentIndent === null) break;
-    itemIndex = parentIndex;
-    indent = parentIndent;
+  } else if (rules.line) {
+    ranges.push({ from: currentLine.start, to: currentLine.end });
+  }
+
+  if (hasFirstLineContent && itemEndLineIndex > item.startLine) {
+    ranges.push({ from: contentStart, to: itemEndLine.end });
+  }
+
+  const itemStart = startLine.start + item.markerStart;
+  ranges.push({ from: itemStart, to: itemEndLine.end });
+
+  let blockIndex: number | null = item.blockIndex;
+  while (blockIndex !== null) {
+    const block: ListBlockNode = structure.blocks[blockIndex];
+    ranges.push({ from: lines[block.startLine].start, to: lines[block.endLine].end });
+    blockIndex = block.parentItemIndex !== null ? structure.items[block.parentItemIndex].blockIndex : null;
   }
 
   return ranges;
@@ -1845,20 +2143,29 @@ export function getSelectionRange(selection: SelectionState): TextRange {
 export function expandSelection(
   text: string,
   selection: SelectionState,
-  inputRules: Partial<SelectionRules> = DEFAULT_RULES
+  inputRules: Partial<SelectionRules> = DEFAULT_RULES,
+  sharedContext?: DocumentContext
 ): TextRange {
-  const rules = { ...DEFAULT_RULES, ...inputRules };
+  const rules = normalizeSelectionRules(inputRules);
   const current = normalizeRange(getSelectionRange(selection), text.length);
-  const context = createDocumentContext(text);
+  const context =
+    sharedContext && sharedContext.text === text ? sharedContext : createDocumentContext(text);
   const candidates: Array<TextRange | null> = [];
   const cursor = current.from;
   const fenceContext = rules.code ? findContainingFenceContext(context, current) : null;
-  const latexRanges = rules.latex ? findContainingLatexRanges(context, current) : [];
-  const lineIndex = lineNumberAt(text, clamp(current.from, 0, text.length));
+  const latexRanges = rules.latex && !fenceContext ? findContainingLatexRanges(context, current) : [];
+  const lineIndex = lineNumberAt(text, clamp(current.from, 0, text.length), context.lines);
   const currentLine = context.lines[lineIndex];
-  const listInfo = rules.list && !fenceContext ? getListInfo(currentLine?.text ?? "") : null;
-  const isOnHeadingLine = rules.heading && headingLevelAt(context, lineIndex) !== null;
-  const headingRanges = rules.heading ? headingHierarchyRanges(context, lineIndex) : [];
+  const listStructure = rules.list && !fenceContext ? getDocumentListStructure(context) : null;
+  const listItemIndex = listStructure ? listStructure.lineToItemIndex[lineIndex] : null;
+  const listItem = listStructure && listItemIndex !== null ? listStructure.items[listItemIndex] : null;
+  const headings = rules.heading ? getDocumentHeadings(context) : [];
+  const headingIdx = rules.heading ? findHeadingIndexAtOrBefore(headings, lineIndex) : -1;
+  const isOnHeadingLine = headingIdx !== -1 && headings[headingIdx].line === lineIndex;
+  const headingRanges: TextRange[] = [];
+  for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
+    headingRanges.push(headings[idx].range);
+  }
 
   if (current.from === current.to) candidates.push(expandWord(text, cursor, context.lineGraphemes));
 
@@ -1881,27 +2188,35 @@ export function expandSelection(
     const latexScope = latexRanges[latexRanges.length - 1];
     candidates.push(
       ...sortRangesInnermostFirst([
-        ...addSurroundingPairRanges(text, current, false, latexScope),
+        ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
         ...latexRanges
       ])
     );
-    const listRanges = listInfo ? getListExpansionRanges(context, current) : [];
+    const listRanges =
+      listStructure && listItem
+        ? getListExpansionRanges(context, listStructure, current, rules)
+        : [];
     if (listRanges.some((range) => rangeContains(range, current))) {
       candidates.push(...listRanges);
     } else if (rules.line) {
       candidates.push(getCodeLineRange(text, current));
       candidates.push(expandParagraph(context, current));
     }
-  } else if (listInfo && currentLine) {
-    const listRanges = getListExpansionRanges(context, current);
+  } else if (listStructure && listItem && currentLine) {
+    const listRanges = getListExpansionRanges(context, listStructure, current, rules);
     if (listRanges.some((range) => rangeContains(range, current))) {
       if (current.from !== current.to) {
+        const startLine = context.lines[listItem.startLine];
+        const itemEndLineIndex = getItemEndLineIndex(text, listItem, current, context.lines);
+        const itemEndLine = context.lines[itemEndLineIndex];
         const itemContentScope = {
-          from: currentLine.start + listInfo.contentStart,
-          to: currentLine.end
+          from: startLine.start + listItem.contentStart,
+          to: itemEndLine.end
         };
         if (rangeContains(itemContentScope, current)) {
-          candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+          if (rules.pairs) {
+            candidates.push(...addSurroundingPairRanges(text, current, true, itemContentScope));
+          }
           candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
       }
@@ -1914,7 +2229,9 @@ export function expandSelection(
     const headingLineScope = { from: currentLine.start, to: currentLine.end };
     if (rangeContains(headingLineScope, current)) {
       if (current.from !== current.to) {
-        candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+        if (rules.pairs) {
+          candidates.push(...addSurroundingPairRanges(text, current, true, headingLineScope));
+        }
         candidates.push(expandWordRun(text, current, context.lineGraphemes));
       }
       candidates.push(headingLineScope);
@@ -1925,10 +2242,14 @@ export function expandSelection(
   } else {
     const paragraphRange = expandParagraph(context, current);
     const endOffset = current.to > current.from ? current.to - 1 : current.from;
-    const isSingleLine = lineNumberAt(text, endOffset) === lineIndex;
+    const isSingleLine = lineNumberAt(text, endOffset, context.lines) === lineIndex;
     if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
-      const paragraphScope = paragraphRange ?? { from: 0, to: text.length };
-      candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
+      const paragraphScope =
+        paragraphRange ??
+        (currentLine ? { from: currentLine.start, to: currentLine.end } : { from: 0, to: text.length });
+      if (rules.pairs) {
+        candidates.push(...addSurroundingPairRanges(text, current, true, paragraphScope));
+      }
       candidates.push(expandAdjacentBoundaries(text, current, rules, context.lineGraphemes));
       candidates.push(expandBoundaryRun(text, current, rules, context.lineGraphemes));
       candidates.push(expandWordRun(text, current, context.lineGraphemes));
@@ -1980,25 +2301,63 @@ export function shrinkSelection(history: SelectionState[], current: SelectionSta
   return { anchor: current.head, head: current.head };
 }
 
-export function positionToOffset(text: string, position: TextPosition): number {
-  const lines = getLines(text);
+export function positionToOffsetFromLines(lines: readonly LineInfo[], position: TextPosition): number {
   const line = clamp(position.line, 0, Math.max(0, lines.length - 1));
   const target = lines[line];
   return target.start + clamp(position.ch, 0, target.end - target.start);
 }
 
-export function offsetToPosition(text: string, offset: number): TextPosition {
-  const safeOffset = clamp(offset, 0, text.length);
-  const lines = getLines(text);
-  const line = lineNumberAt(text, safeOffset);
+export function offsetToPositionFromLines(
+  lines: readonly LineInfo[],
+  textLength: number,
+  offset: number
+): TextPosition {
+  const safeOffset = clamp(offset, 0, textLength);
+  const line = lineNumberAtLines(lines, safeOffset);
   return { line, ch: safeOffset - lines[line].start };
+}
+
+export function positionToOffset(text: string, position: TextPosition): number {
+  return positionToOffsetFromLines(getLines(text), position);
+}
+
+export function offsetToPosition(text: string, offset: number): TextPosition {
+  return offsetToPositionFromLines(getLines(text), text.length, offset);
 }
 
 export function getDefaultSelectionRules(): SelectionRules {
   return { ...DEFAULT_RULES };
 }
 
+export function normalizeSelectionRules(
+  input?: Partial<Record<keyof SelectionRules, unknown>> | null
+): SelectionRules {
+  const rules = getDefaultSelectionRules();
+  if (!input) return rules;
+  for (const key of Object.keys(rules) as Array<keyof SelectionRules>) {
+    const value = input[key];
+    if (typeof value === "boolean") {
+      rules[key] = value;
+    }
+  }
+  return rules;
+}
+
 export function getDocumentBodyRange(text: string): TextRange | null {
-  const lines = getLines(text);
-  return parseFrontmatter(lines, text.length)?.bodyRange ?? null;
+  if (!text.startsWith("---")) return null;
+  const firstNewline = text.indexOf("\n");
+  if (firstNewline === -1) return null;
+  if (!FRONTMATTER_OPEN.test(text.slice(0, firstNewline))) return null;
+
+  let start = firstNewline + 1;
+  while (start <= text.length) {
+    const end = text.indexOf("\n", start);
+    const actualEnd = end === -1 ? text.length : end;
+    if (FRONTMATTER_CLOSE.test(text.slice(start, actualEnd))) {
+      return end !== -1 ? { from: end + 1, to: text.length } : null;
+    }
+    if (end === -1) break;
+    start = end + 1;
+  }
+  return null;
 }

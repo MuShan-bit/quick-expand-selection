@@ -21,7 +21,7 @@ English | [简体中文](README.zh-CN.md)
 - **CJK word segmentation** — Uses `Intl.Segmenter` so a collapsed cursor in Chinese or Japanese prose selects an individual word before expanding to the full character run.
 - **Full multi-cursor support** — Expands and shrinks each cursor independently, cleanly handles merging at full-document scope, and restores all cursors when shrinking back.
 - **Reliable shrink history** — Steps cleanly back through every expansion level—including from full-document selections and notes with YAML frontmatter / Live Preview properties—and collapses to a cursor when no history remains.
-- **Configurable & localized** — Every rule can be toggled individually in settings. UI strings automatically follow Obsidian's interface language (English fallback + Simplified Chinese). Works on both desktop and mobile.
+- **Configurable & localized** — Every rule can be toggled individually in settings. UI strings automatically follow Obsidian's interface language (English fallback + Simplified and Traditional Chinese). Works on both desktop and mobile.
 
 ---
 
@@ -121,7 +121,8 @@ Open **Settings → Quick Expand Selection** to enable or disable individual exp
 | Rule | Default | Behavior |
 | :--- | :---: | :--- |
 | **Whitespace** | On | Treat consecutive spaces and tabs as intermediate expansion boundaries. |
-| **Punctuation and symbols** | On | Treat Markdown markers, punctuation, and symbols as expansion boundaries. |
+| **Punctuation and symbols** | On | Treat adjacent punctuation and symbols as intermediate expansion boundaries (and include them in non-whitespace tokens). |
+| **Pairs and inline syntax** | On | Expand inner-then-outer across brackets, quotes, Obsidian wikilinks (`[[...]]`), and Markdown inline formatting (`**...**`, `~~...~~`, `==...==`, `` `...` ``). |
 | **Paragraphs and lines** | On | Expand to the current line, then to the enclosing paragraph. |
 | **List hierarchy** | On | Expand through list-item content, list item with marker, nested list block, and parent list blocks. |
 | **Code blocks** | On | Use IDE-style pair/line/body/fence expansion inside fenced code blocks. |

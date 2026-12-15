@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   expandSelection,
+  getDefaultSelectionRules,
   getSelectionRange,
+  normalizeSelectionRules,
   offsetToPosition,
   positionToOffset,
   shrinkSelection,
@@ -14,6 +16,7 @@ import type { TextRange } from "../src/selection";
 const allRules: SelectionRules = {
   whitespace: true,
   punctuation: true,
+  pairs: true,
   line: true,
   list: true,
   code: true,
@@ -1616,4 +1619,612 @@ test("completes spanned lines before section for manual cross-block selections f
   const latexSection = expandSelection(listLatex, { anchor: latexLine.from, head: latexLine.to }, allRules);
   assert.equal(selected(listLatex, latexLine), "- $$\na + b\n$$");
   assert.equal(selected(listLatex, latexSection), "# Title\n\n- $$\na + b\n$$\n\n正文\n");
+});
+
+test("keeps single-line boundary pair scanning scoped to the current line when expandParagraph returns null", () => {
+  // 1. YAML frontmatter with unclosed parenthesis must not leak past --- into body
+  const fmDoc = "---\ntitle: (draft\n---\n\nBody (ok) extra )";
+  const fmNext = expandSelection(fmDoc, at(fmDoc, "draft"), allRules);
+  assert.equal(selected(fmDoc, fmNext), ": (draft");
+
+  // 2. Heading line with rules.heading disabled must not match across blank line
+  const headingDoc = "# Heading (open\n\nBody close)";
+  const headingNext = expandSelection(headingDoc, at(headingDoc, "open"), {
+    ...allRules,
+    heading: false
+  });
+  assert.equal(selected(headingDoc, headingNext), " (open");
+
+  // 3. Fenced code line with rules.code disabled must not pair across fence backticks
+  const fenceDoc = "```js\nconst x = (foo\n```\n\nBody bar)";
+  const fenceNext = expandSelection(fenceDoc, at(fenceDoc, "foo"), {
+    ...allRules,
+    code: false
+  });
+  assert.equal(selected(fenceDoc, fenceNext), " = (foo");
+});
+
+function expandSteps(text: string, initial: SelectionState, maxSteps = 12): string[] {
+  let current = initial;
+  const steps: string[] = [];
+  for (let index = 0; index < maxSteps; index += 1) {
+    const next = expandSelection(text, current, allRules);
+    if (next.from === current.anchor && next.to === current.head) break;
+    steps.push(selected(text, next));
+    current = { anchor: next.from, head: next.to };
+  }
+  return steps;
+}
+
+function collectExpansionChain(
+  text: string,
+  start: SelectionState,
+  rules: Partial<SelectionRules>,
+  maxSteps = 12
+): string[] {
+  let current = start;
+  const steps: string[] = [selected(text, current)];
+  for (let index = 0; index < maxSteps; index += 1) {
+    const next = expandSelection(text, current, rules);
+    if (next.from === current.anchor && next.to === current.head) break;
+    current = { anchor: next.from, head: next.to };
+    steps.push(selected(text, current));
+  }
+  return steps;
+}
+
+test("expands task list items across standard and custom Obsidian checkboxes without treating brackets as pairs", () => {
+  const text = [
+    "- [ ] buy milk and eggs",
+    "- [x] send report",
+    "- [/] in progress",
+    "- [-] cancelled task",
+    "- [>] deferred task",
+    "- [!] urgent task",
+    "- [?] open question",
+    "- [*] starred *item* here",
+    "- [X] uppercase done"
+  ].join("\n");
+
+  assert.deepEqual(expandSteps(text, at(text, "milk")), [
+    "buy milk and eggs",
+    "- [ ] buy milk and eggs",
+    text
+  ]);
+
+  // Cursor inside the checkbox must not expand to "[x]" as an ordinary bracket pair
+  const insideCheckbox = expandSelection(text, at(text, "x"), allRules);
+  assert.equal(selected(text, insideCheckbox), "- [x] send report");
+
+  const insideOpenCheckbox = expandSelection(text, { anchor: 3, head: 4 }, allRules);
+  assert.equal(selected(text, insideOpenCheckbox), "- [ ] buy milk and eggs");
+
+  // Custom checkbox statuses skip checkbox prefix first, and [*] does not break *emphasis*
+  assert.deepEqual(expandSteps(text, at(text, "progress")), [
+    "in progress",
+    "- [/] in progress",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "cancelled")), [
+    "cancelled task",
+    "- [-] cancelled task",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "deferred")), [
+    "deferred task",
+    "- [>] deferred task",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "urgent")), [
+    "urgent task",
+    "- [!] urgent task",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "question")), [
+    "open question",
+    "- [?] open question",
+    text
+  ]);
+  assert.deepEqual(expandSteps(text, at(text, "item")), [
+    "*item*",
+    "starred *item* here",
+    "- [*] starred *item* here",
+    text
+  ]);
+
+  // Ordered task list items
+  const orderedTasks = "1. [ ] first task\n2. [x] second task";
+  assert.deepEqual(expandSteps(orderedTasks, at(orderedTasks, "first")), [
+    "first task",
+    "1. [ ] first task",
+    orderedTasks
+  ]);
+});
+
+test("expands multi-line list items and continuation lines cleanly", () => {
+  const text = [
+    "- [ ] buy milk and eggs",
+    "  continued description line",
+    "- [x] send report"
+  ].join("\n");
+
+  // From first line: skips "[ ] " for line content -> full item content -> full item -> list block
+  assert.deepEqual(expandSteps(text, at(text, "milk")), [
+    "buy milk and eggs",
+    "buy milk and eggs\n  continued description line",
+    "- [ ] buy milk and eggs\n  continued description line",
+    text
+  ]);
+
+  // From continuation line: current line -> full item content -> full item -> list block
+  assert.deepEqual(expandSteps(text, at(text, "continued")), [
+    "  continued description line",
+    "buy milk and eggs\n  continued description line",
+    "- [ ] buy milk and eggs\n  continued description line",
+    text
+  ]);
+
+  // Ordered list with 2-space continuation
+  const ordered = "1. first item\n  continued line\n2. second item";
+  assert.deepEqual(expandSteps(ordered, at(ordered, "continued")), [
+    "  continued line",
+    "first item\n  continued line",
+    "1. first item\n  continued line",
+    ordered
+  ]);
+
+  // Multi-paragraph list item (blank line + indented continuation paragraph)
+  const multiPara = [
+    "- [ ] first paragraph",
+    "",
+    "  second paragraph line",
+    "- [x] next task"
+  ].join("\n");
+  assert.deepEqual(expandSteps(multiPara, at(multiPara, "second")), [
+    "  second paragraph line",
+    "first paragraph\n\n  second paragraph line",
+    "- [ ] first paragraph\n\n  second paragraph line",
+    multiPara
+  ]);
+
+  // Multi-line continuation with inline pair and LaTeX + CRLF line endings
+  const withLatex = "- [ ] compute formula\r\n  result $a + b$\r\n- [x] verify";
+  assert.deepEqual(expandSteps(withLatex, at(withLatex, "a", 1)), [
+    "a + b",
+    "$a + b$",
+    "  result $a + b$\r",
+    "compute formula\r\n  result $a + b$\r",
+    "- [ ] compute formula\r\n  result $a + b$\r",
+    withLatex
+  ]);
+});
+
+test("expands loose lists and nested loose lists without swallowing outer blank lines", () => {
+  const loose = [
+    "",
+    "- [ ] item one",
+    "",
+    "- [x] item two",
+    "",
+    "- [ ] item three",
+    ""
+  ].join("\n");
+
+  const expectedBlock = "- [ ] item one\n\n- [x] item two\n\n- [ ] item three";
+  assert.deepEqual(expandSteps(loose, at(loose, "one")), [
+    "item one",
+    "- [ ] item one",
+    expectedBlock,
+    loose
+  ]);
+  assert.deepEqual(expandSteps(loose, at(loose, "two")), [
+    "item two",
+    "- [x] item two",
+    expectedBlock,
+    loose
+  ]);
+
+  // Nested loose list
+  const nestedLoose = [
+    "- parent one",
+    "",
+    "  - child one",
+    "    child one detail",
+    "",
+    "  - child two",
+    "",
+    "- parent two"
+  ].join("\n");
+  assert.deepEqual(expandSteps(nestedLoose, at(nestedLoose, "detail")), [
+    "    child one detail",
+    "child one\n    child one detail",
+    "- child one\n    child one detail",
+    "  - child one\n    child one detail\n\n  - child two",
+    nestedLoose
+  ]);
+
+  // Different list marker types separated by blank line remain distinct list blocks
+  const mixedLists = "- bullet 1\n- bullet 2\n\n1. ordered 1\n2. ordered 2";
+  assert.deepEqual(expandSteps(mixedLists, at(mixedLists, "bullet", 0)), [
+    "bullet 1",
+    "- bullet 1",
+    "- bullet 1\n- bullet 2",
+    mixedLists
+  ]);
+  assert.deepEqual(expandSteps(mixedLists, at(mixedLists, "ordered", 0)), [
+    "ordered 1",
+    "1. ordered 1",
+    "1. ordered 1\n2. ordered 2",
+    mixedLists
+  ]);
+});
+
+test("normalizes mixed Tab and space indentation using 4-column tab stops", () => {
+  const mixedIndent = [
+    "- root",
+    "  - two spaces",
+    "\t- one tab",
+    "    - four spaces",
+    "  \t- two spaces and tab",
+    "\t  - tab and two spaces",
+    "  - two spaces sibling",
+    "- root sibling"
+  ].join("\n");
+
+  // One tab (width 4) is nested under two spaces (width 2), and shares level with
+  // four spaces (width 4) and two spaces + tab (width 4).
+  // Tab + two spaces (width 6) is nested under the width-4 block.
+  assert.deepEqual(expandSteps(mixedIndent, at(mixedIndent, "tab", 2)), [
+    "tab and two spaces",
+    "- tab and two spaces",
+    "\t  - tab and two spaces",
+    "\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces",
+    "  - two spaces\n\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces\n  - two spaces sibling",
+    mixedIndent
+  ]);
+
+  // Verify character offset (markerStart) vs visual width (indentWidth) on tab-indented item
+  assert.deepEqual(expandSteps(mixedIndent, at(mixedIndent, "one")), [
+    "one tab",
+    "- one tab",
+    "\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces",
+    "  - two spaces\n\t- one tab\n    - four spaces\n  \t- two spaces and tab\n\t  - tab and two spaces\n  - two spaces sibling",
+    mixedIndent
+  ]);
+
+  // Tab continuation line under 2-space nested list item
+  const tabContinuation = [
+    "- parent",
+    "  - child",
+    "\tcontinued with tab",
+    "  - sibling"
+  ].join("\n");
+  assert.deepEqual(expandSteps(tabContinuation, at(tabContinuation, "continued")), [
+    "\tcontinued with tab",
+    "child\n\tcontinued with tab",
+    "- child\n\tcontinued with tab",
+    "  - child\n\tcontinued with tab\n  - sibling",
+    tabContinuation
+  ]);
+});
+
+test("prevents false-positive checkbox matches and terminates lists cleanly at block boundaries", () => {
+  // Wikilink and Markdown links must not be confused with task checkboxes
+  const wikilinkList = "- [[wikilink]]\n- [link](url)\n- [a](url)\n- [ab] text\n- [] empty\n- [[]] nested";
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "wikilink")), [
+    "[[wikilink]]",
+    "- [[wikilink]]",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "link", 1)), [
+    "[link]",
+    "[link](url)",
+    "- [link](url)",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "a", 0)), [
+    "[a]",
+    "[a](url)",
+    "- [a](url)",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "text")), [
+    "[ab] text",
+    "- [ab] text",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "empty")), [
+    "[] empty",
+    "- [] empty",
+    wikilinkList
+  ]);
+  assert.deepEqual(expandSteps(wikilinkList, at(wikilinkList, "nested")), [
+    "[[]] nested",
+    "- [[]] nested",
+    wikilinkList
+  ]);
+
+  // List followed by blank line and normal paragraph: paragraph is excluded, no trailing blank line
+  const listThenPara = "- [ ] item one\n- [x] item two\n\nNormal paragraph here.";
+  assert.deepEqual(expandSteps(listThenPara, at(listThenPara, "one")), [
+    "item one",
+    "- [ ] item one",
+    "- [ ] item one\n- [x] item two",
+    listThenPara
+  ]);
+  assert.equal(
+    selected(listThenPara, expandSelection(listThenPara, at(listThenPara, "Normal"), { ...allRules, whitespace: false })),
+    "Normal paragraph here."
+  );
+
+  // List followed immediately by unindented paragraph must not swallow it as continuation
+  const listImmediatePara = "- item one\nNormal line";
+  assert.deepEqual(expandSteps(listImmediatePara, at(listImmediatePara, "one")), [
+    "item one",
+    "- item one",
+    listImmediatePara
+  ]);
+
+  // Fenced code block (including indented code lines) must not be treated as list continuation
+  const listBeforeFence = [
+    "- item one",
+    "```ts",
+    "  const value = 1;",
+    "```",
+    "- item two"
+  ].join("\n");
+  assert.deepEqual(expandSteps(listBeforeFence, at(listBeforeFence, "one")), [
+    "item one",
+    "- item one",
+    listBeforeFence
+  ]);
+  assert.deepEqual(expandSteps(listBeforeFence, at(listBeforeFence, "value")), [
+    "  const value = 1;",
+    "```ts\n  const value = 1;\n```",
+    listBeforeFence
+  ]);
+
+  // Heading (including indented heading) and thematic break terminate list cleanly
+  const listBeforeHeading = "# Section\n\n- item one\n  ## Subheading\n- item two";
+  assert.deepEqual(expandSteps(listBeforeHeading, at(listBeforeHeading, "one")), [
+    "item one",
+    "- item one",
+    listBeforeHeading
+  ]);
+
+  const listWithBreak = "- item one\n\n---\n\n- item two";
+  assert.deepEqual(expandSteps(listWithBreak, at(listWithBreak, "one")), [
+    "item one",
+    "- item one",
+    listWithBreak
+  ]);
+
+  // Standalone indented text after normal paragraph is not treated as a list continuation
+  const standaloneIndented = "Normal paragraph\n\n  indented prose";
+  assert.deepEqual(expandSteps(standaloneIndented, at(standaloneIndented, "indented")), [
+    "  indented ",
+    "  indented prose",
+    standaloneIndented
+  ]);
+
+  // Spaced thematic break ("- - -") terminates list and is not parsed as a list item
+  const spacedBreak = "- item one\n- - -\n- item two";
+  assert.deepEqual(expandSteps(spacedBreak, at(spacedBreak, "one")), [
+    "item one",
+    "- item one",
+    spacedBreak
+  ]);
+
+  // Indented fenced code block is not treated as a list continuation
+  const indentedFence = "- item one\n  ```ts\n  const value = 1;\n  ```\n- item two";
+  assert.deepEqual(expandSteps(indentedFence, at(indentedFence, "one")), [
+    "item one",
+    "- item one",
+    indentedFence
+  ]);
+  assert.deepEqual(expandSteps(indentedFence, at(indentedFence, "value")), [
+    "  const value = 1;",
+    "  ```ts\n  const value = 1;\n  ```",
+    indentedFence
+  ]);
+
+  // Parent continuation line after nested child list attaches to parent, not child
+  const parentContAfterChild = [
+    "- parent one",
+    "  - child one",
+    "  parent continuation",
+    "- parent two"
+  ].join("\n");
+  assert.deepEqual(expandSteps(parentContAfterChild, at(parentContAfterChild, "child")), [
+    "child one",
+    "- child one",
+    "  - child one",
+    parentContAfterChild
+  ]);
+  assert.deepEqual(expandSteps(parentContAfterChild, at(parentContAfterChild, "continuation")), [
+    "  parent continuation",
+    "parent one\n  - child one\n  parent continuation",
+    "- parent one\n  - child one\n  parent continuation",
+    parentContAfterChild
+  ]);
+
+  // Frontmatter lists do not leak into document body lists
+  const frontmatterList = "---\ntags:\n  - alpha\n---\n\n- beta\n- gamma";
+  assert.deepEqual(expandSteps(frontmatterList, at(frontmatterList, "beta")), [
+    "- beta",
+    "- beta\n- gamma",
+    "\n- beta\n- gamma",
+    frontmatterList
+  ]);
+});
+
+test("punctuation: false with pairs: true skips punctuation boundaries while keeping pairs and inline syntax", () => {
+  const rules: SelectionRules = { ...allRules, punctuation: false, pairs: true };
+
+  // Plain punctuation boundary is skipped
+  const sentence = "中文。下一句";
+  assert.equal(selected(sentence, expandSelection(sentence, at(sentence, "中文"), rules)), sentence);
+
+  // Markdown inline formatting still expands inner-then-outer
+  const boldText = "这里有 **bold text** 测试。";
+  const boldInner = expandSelection(boldText, at(boldText, "bold"), rules);
+  const boldOuter = expandSelection(boldText, { anchor: boldInner.from, head: boldInner.to }, rules);
+  assert.equal(selected(boldText, boldInner), "bold text");
+  assert.equal(selected(boldText, boldOuter), "**bold text**");
+
+  const strikeText = "这里有 ~~strike text~~ 测试。";
+  const strikeInner = expandSelection(strikeText, at(strikeText, "strike"), rules);
+  const strikeOuter = expandSelection(strikeText, { anchor: strikeInner.from, head: strikeInner.to }, rules);
+  assert.equal(selected(strikeText, strikeInner), "strike text");
+  assert.equal(selected(strikeText, strikeOuter), "~~strike text~~");
+
+  const highlightText = "这里有 ==highlight text== 测试。";
+  const highlightInner = expandSelection(highlightText, at(highlightText, "highlight"), rules);
+  const highlightOuter = expandSelection(highlightText, { anchor: highlightInner.from, head: highlightInner.to }, rules);
+  assert.equal(selected(highlightText, highlightInner), "highlight text");
+  assert.equal(selected(highlightText, highlightOuter), "==highlight text==");
+
+  // Wikilink, brackets, quotes, and inline code still expand inner-then-outer
+  const wikilinkText = "参考 [[My Note|My Alias]] 说明";
+  const wikiInner = expandSelection(wikilinkText, at(wikilinkText, "My"), rules);
+  const wikiOuter = expandSelection(wikilinkText, { anchor: wikiInner.from, head: wikiInner.to }, rules);
+  assert.equal(selected(wikilinkText, wikiInner), "My Note|My Alias");
+  assert.equal(selected(wikilinkText, wikiOuter), "[[My Note|My Alias]]");
+
+  const parenText = "prefix (grouped terms) suffix";
+  const parenInner = expandSelection(parenText, at(parenText, "grouped"), rules);
+  const parenOuter = expandSelection(parenText, { anchor: parenInner.from, head: parenInner.to }, rules);
+  assert.equal(selected(parenText, parenInner), "grouped terms");
+  assert.equal(selected(parenText, parenOuter), "(grouped terms)");
+
+  const quoteText = "prefix \"quoted terms\" suffix";
+  const quoteInner = expandSelection(quoteText, at(quoteText, "quoted"), rules);
+  const quoteOuter = expandSelection(quoteText, { anchor: quoteInner.from, head: quoteInner.to }, rules);
+  assert.equal(selected(quoteText, quoteInner), "quoted terms");
+  assert.equal(selected(quoteText, quoteOuter), "\"quoted terms\"");
+
+  const codeText = "prefix `inline code` suffix";
+  const codeInner = expandSelection(codeText, at(codeText, "inline"), rules);
+  const codeOuter = expandSelection(codeText, { anchor: codeInner.from, head: codeInner.to }, rules);
+  assert.equal(selected(codeText, codeInner), "inline code");
+  assert.equal(selected(codeText, codeOuter), "`inline code`");
+});
+
+test("pairs: false with punctuation: true skips pairs and Markdown inline delimiters while keeping punctuation boundaries", () => {
+  const rules: SelectionRules = { ...allRules, pairs: false, punctuation: true };
+
+  // Plain punctuation boundaries still work
+  const sentence = "中文。下一句";
+  assert.equal(selected(sentence, expandSelection(sentence, at(sentence, "中文"), rules)), "中文。");
+
+  // Markdown inline delimiters and paired brackets/quotes/wikilinks/inline code are not paired
+  const cases: Array<{ text: string; seed: string; forbidden: string[] }> = [
+    { text: "prefix **bold text** suffix", seed: "bold", forbidden: ["bold text", "**bold text**"] },
+    { text: "prefix ~~strike text~~ suffix", seed: "strike", forbidden: ["strike text", "~~strike text~~"] },
+    { text: "prefix ==highlight text== suffix", seed: "highlight", forbidden: ["highlight text", "==highlight text=="] },
+    { text: "prefix [[My Note|My Alias]] suffix", seed: "My", forbidden: ["My Note|My Alias", "[[My Note|My Alias]]"] },
+    { text: "prefix (grouped terms) suffix", seed: "grouped", forbidden: ["grouped terms", "(grouped terms)"] },
+    { text: "prefix \"quoted terms\" suffix", seed: "quoted", forbidden: ["quoted terms", "\"quoted terms\""] },
+    { text: "prefix `inline code` suffix", seed: "inline", forbidden: ["inline code", "`inline code`"] },
+    { text: "前缀（中文 词组）后缀", seed: "中文", forbidden: ["中文 词组", "（中文 词组）"] }
+  ];
+
+  for (const { text, seed, forbidden } of cases) {
+    const chain = collectExpansionChain(text, at(text, seed), rules);
+    for (const rangeText of forbidden) {
+      assert.ok(
+        !chain.includes(rangeText),
+        `expected pairs: false to skip ${JSON.stringify(rangeText)} in ${JSON.stringify(chain)}`
+      );
+    }
+    assert.equal(chain.at(-1), text);
+  }
+
+  // Adjacent punctuation boundary still works when pairs is disabled
+  const noWsRules: SelectionRules = { ...rules, whitespace: false };
+  const boldText = "prefix **bold text** suffix";
+  assert.equal(selected(boldText, expandSelection(boldText, at(boldText, "bold"), noWsRules)), "**bold");
+
+  // List items, headings, and LaTeX also skip addSurroundingPairRanges when pairs is false
+  const listText = "- item with (grouped terms) here";
+  const listStep = expandSelection(listText, at(listText, "grouped"), rules);
+  assert.equal(selected(listText, listStep), "item with (grouped terms) here");
+
+  const headingText = "## Heading (grouped terms) title\nbody";
+  const headingStep = expandSelection(headingText, at(headingText, "grouped"), rules);
+  assert.equal(selected(headingText, headingStep), "## Heading (grouped terms) title");
+
+  const latexText = "$$\\frac{a}{b}$$";
+  const latexStep = expandSelection(latexText, at(latexText, "a", 1), rules);
+  assert.equal(selected(latexText, latexStep), "\\frac{a}{b}");
+});
+
+test("pairs: false with punctuation: false skips both pairs and punctuation boundaries", () => {
+  const rules: SelectionRules = { ...allRules, pairs: false, punctuation: false };
+  const noWsRules: SelectionRules = { ...rules, whitespace: false };
+
+  const sentence = "中文。下一句";
+  assert.equal(selected(sentence, expandSelection(sentence, at(sentence, "中文"), rules)), sentence);
+
+  const boldText = "prefix **bold text** suffix";
+  assert.equal(selected(boldText, expandSelection(boldText, at(boldText, "bold"), rules)), "bold ");
+  assert.equal(selected(boldText, expandSelection(boldText, at(boldText, "bold"), noWsRules)), boldText);
+
+  const parenText = "prefix (grouped terms) suffix";
+  assert.equal(selected(parenText, expandSelection(parenText, at(parenText, "grouped"), noWsRules)), parenText);
+
+  const wikiText = "prefix [[My Note|My Alias]] suffix";
+  assert.equal(selected(wikiText, expandSelection(wikiText, at(wikiText, "My"), noWsRules)), wikiText);
+});
+
+test("code block IDE-style pair expansion remains governed by rules.code rather than rules.pairs", () => {
+  const codeDoc = "```js\nconst value = fn(arg);\n```";
+  const arg = at(codeDoc, "arg");
+
+  // When rules.code is on, fenced code blocks keep their own IDE-style pair expansion
+  const withCodeOn = expandSelection(codeDoc, arg, { ...allRules, pairs: false, code: true });
+  assert.equal(selected(codeDoc, withCodeOn), "(arg)");
+
+  // When rules.code is off, fenced code content falls through to prose rules where pairs: false applies
+  const withCodeOff = expandSelection(codeDoc, arg, {
+    ...allRules,
+    code: false,
+    pairs: false,
+    punctuation: false,
+    whitespace: false
+  });
+  assert.equal(selected(codeDoc, withCodeOff), "const value = fn(arg);");
+});
+
+test("defaults missing pairs rule to true for backward compatibility with v1.1.1 saved settings", () => {
+  const legacySavedRules = {
+    whitespace: true,
+    punctuation: false,
+    line: true,
+    list: true,
+    code: true,
+    latex: true,
+    heading: false
+  };
+
+  assert.deepEqual(normalizeSelectionRules(legacySavedRules), {
+    ...getDefaultSelectionRules(),
+    punctuation: false,
+    pairs: true,
+    heading: false
+  });
+
+  // Handles null, undefined, and invalid non-boolean values safely
+  assert.deepEqual(normalizeSelectionRules(null), getDefaultSelectionRules());
+  assert.deepEqual(normalizeSelectionRules(undefined), getDefaultSelectionRules());
+  assert.deepEqual(
+    normalizeSelectionRules({ pairs: undefined, punctuation: "yes" as unknown as boolean }),
+    getDefaultSelectionRules()
+  );
+  assert.equal(normalizeSelectionRules({ pairs: false }).pairs, false);
+
+  // expandSelection itself defaults omitted pairs to true
+  const text = "prefix **bold text** suffix";
+  const next = expandSelection(text, at(text, "bold"), legacySavedRules);
+  assert.equal(selected(text, next), "bold text");
 });
