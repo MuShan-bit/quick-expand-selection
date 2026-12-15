@@ -12,10 +12,13 @@ import {
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
 const PANDOC_NON_LANGUAGE_CLASSES = new Set([
+  "sourcecode",
   "numberlines",
   "number-lines",
   "line-numbers",
   "linenumbers",
+  "lineanchors",
+  "line-anchors",
   "fold",
   "collapsed"
 ]);
@@ -28,33 +31,103 @@ function normalizeFenceLanguageToken(raw: string): string {
     .replace(/^(?:language-|lang-)/u, "");
 }
 
+function scanPandocAttributeTokens(trimmed: string): string[] {
+  // Scan inside `{ ... }`, honoring single/double quoted strings with backslash escapes
+  // so `}` or spaces inside quoted attribute values never break tokenization.
+  const rawTokens: string[] = [];
+  let cursor = 1;
+  while (cursor < trimmed.length) {
+    while (cursor < trimmed.length && /[\s,]/u.test(trimmed[cursor])) cursor += 1;
+    if (cursor >= trimmed.length || trimmed[cursor] === "}") break;
+
+    if (trimmed[cursor] === "=") {
+      // Standalone `=` or raw attribute token like `=html`
+      const start = cursor;
+      cursor += 1;
+      while (cursor < trimmed.length && !/[\s,}]/u.test(trimmed[cursor])) cursor += 1;
+      rawTokens.push(trimmed.slice(start, cursor));
+      continue;
+    }
+
+    const start = cursor;
+    let inQuote: "\"" | "'" | null = null;
+    while (cursor < trimmed.length) {
+      const ch = trimmed[cursor];
+      if (inQuote !== null) {
+        if (ch === "\\" && cursor + 1 < trimmed.length) {
+          cursor += 2;
+          continue;
+        }
+        if (ch === inQuote) inQuote = null;
+        cursor += 1;
+        continue;
+      }
+      if (ch === "\"" || ch === "'") {
+        inQuote = ch;
+        cursor += 1;
+        continue;
+      }
+      if (/[\s,}]/u.test(ch)) break;
+      cursor += 1;
+    }
+    rawTokens.push(trimmed.slice(start, cursor));
+  }
+
+  // Filter out `key=value`, `key = value`, `=raw`, and `#id` tokens
+  const filtered: string[] = [];
+  for (let i = 0; i < rawTokens.length; i += 1) {
+    const token = rawTokens[i];
+    if (token.startsWith("#") || token.startsWith("=")) continue;
+    if (token.includes("=")) {
+      // Handle `key= value` where value was split into next token
+      if (token.endsWith("=") && i + 1 < rawTokens.length) i += 1;
+      continue;
+    }
+    // Handle `key = value` or `key =value`
+    if (i + 1 < rawTokens.length && rawTokens[i + 1].startsWith("=")) {
+      if (rawTokens[i + 1] === "=" && i + 2 < rawTokens.length) {
+        i += 2;
+      } else {
+        i += 1;
+      }
+      continue;
+    }
+    filtered.push(token);
+  }
+  return filtered;
+}
+
 export function parseFenceLanguage(infoString: string): string {
   const trimmed = infoString.trim();
   if (!trimmed) return "";
 
   if (trimmed.startsWith("{")) {
-    const closeBrace = trimmed.indexOf("}");
-    const inside = (closeBrace === -1 ? trimmed.slice(1) : trimmed.slice(1, closeBrace)).trim();
-    if (!inside) return "";
-    // Remove key=value attributes (including quoted values containing spaces) before tokenizing
-    const withoutAttrs = inside.replace(/[^\s,=]+=(?:"[^"]*"|'[^']*'|[^\s,]*)/gu, " ");
-    const tokens = withoutAttrs.split(/[\s,]+/u).filter(Boolean);
-    let bareCandidate = "";
+    const tokens = scanPandocAttributeTokens(trimmed);
+    if (tokens.length === 0) return "";
+
+    const classCandidates: string[] = [];
+    const bareCandidates: string[] = [];
     for (const token of tokens) {
-      if (token.startsWith("#")) continue;
       if (token.startsWith(".")) {
         const normalized = normalizeFenceLanguageToken(token);
         if (normalized && !PANDOC_NON_LANGUAGE_CLASSES.has(normalized)) {
-          return normalized;
+          classCandidates.push(normalized);
         }
-      } else if (!bareCandidate) {
+      } else {
         const normalized = normalizeFenceLanguageToken(token);
         if (normalized && !PANDOC_NON_LANGUAGE_CLASSES.has(normalized)) {
-          bareCandidate = normalized;
+          bareCandidates.push(normalized);
         }
       }
     }
-    return bareCandidate;
+
+    // Prefer a recognized language class, then first non-display class, then recognized/first bare token
+    const knownClass = classCandidates.find((lang) => isKnownCodeLanguage(lang));
+    if (knownClass) return knownClass;
+    if (classCandidates.length > 0) return classCandidates[0];
+    const knownBare = bareCandidates.find((lang) => isKnownCodeLanguage(lang));
+    if (knownBare) return knownBare;
+    return bareCandidates[0] ?? "";
   }
 
   const match = trimmed.match(/^[^\s,{:]+/u);
@@ -362,6 +435,8 @@ const DASH_COMMENT_LANGUAGES = new Set([
   "elm",
   "purs",
   "purescript",
+  "agda",
+  "idris",
   "ada",
   "vhdl",
   "applescript"
@@ -410,6 +485,17 @@ const WHITESPACE_HASH_COMMENT_LANGUAGES = new Set([
 ]);
 
 const RAW_BACKTICK_LANGUAGES = new Set(["go", "golang"]);
+
+function isKnownCodeLanguage(normalized: string): boolean {
+  return (
+    SLASH_LINE_COMMENT_LANGUAGES.has(normalized) ||
+    BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized) ||
+    HASH_COMMENT_LANGUAGES.has(normalized) ||
+    DASH_COMMENT_LANGUAGES.has(normalized) ||
+    HASKELL_BLOCK_COMMENT_LANGUAGES.has(normalized) ||
+    LUA_BLOCK_COMMENT_LANGUAGES.has(normalized)
+  );
+}
 
 type HashCommentMode = "none" | "any" | "shell" | "php" | "whitespace-or-line-start" | "leading";
 
@@ -464,6 +550,16 @@ function isAtLineStart(text: string, index: number, scopeFrom: number): boolean 
   return true;
 }
 
+function isCssUrlOpenParen(text: string, parenIndex: number, scopeFrom: number): boolean {
+  if (parenIndex - 3 < scopeFrom) return false;
+  const word = text.slice(parenIndex - 3, parenIndex).toLowerCase();
+  if (word !== "url") return false;
+  if (parenIndex - 4 >= scopeFrom && /[a-zA-Z0-9_-]/u.test(text[parenIndex - 4])) {
+    return false;
+  }
+  return true;
+}
+
 function isSlashLineComment(
   text: string,
   index: number,
@@ -478,14 +574,14 @@ function isSlashLineComment(
   if (syntax.cssPreprocessorSlashComment) {
     if (previous === ";" || previous === "{" || previous === "}") return true;
     if (!isWhitespace(previous)) return false;
-    // In SCSS/Less/Sass/Stylus, `url( //cdn/a.png )` has inline whitespace between `(` and `//`
-    // and is a protocol-relative URL, not a line comment.
+    // In SCSS/Less/Sass/Stylus, `url( //cdn/a.png )` has inline whitespace between `url(` and `//`
+    // and is a protocol-relative URL, not a line comment; `calc( // ...` and `$m: ( // ...` remain comments.
     if (isInlineWhitespace(previous)) {
       for (let cursor = index - 1; cursor >= scopeFrom; cursor -= 1) {
         const ch = text[cursor];
         if (ch === "\n") return true;
         if (!isInlineWhitespace(ch)) {
-          return ch !== "(";
+          return !(ch === "(" && isCssUrlOpenParen(text, cursor, scopeFrom));
         }
       }
     }
@@ -586,6 +682,57 @@ function findNestedBlockCommentEnd(
   return { closedEnd: -1, fallbackCloseMap };
 }
 
+function buildLuaCloseIndex(
+  text: string,
+  startFrom: number,
+  scopeTo: number
+): Map<number, number[]> {
+  // Single O(N) scope-bounded scan collecting all `]=*]` closing positions per `=` level.
+  // Advances cursor to the closing `]` so overlapping `]==]==]` both get indexed.
+  const byLevel = new Map<number, number[]>();
+  for (let cursor = startFrom; cursor + 1 < scopeTo; cursor += 1) {
+    if (text[cursor] !== "]") continue;
+    let eqCount = 0;
+    while (cursor + 1 + eqCount < scopeTo && text[cursor + 1 + eqCount] === "=") {
+      eqCount += 1;
+    }
+    const closeEndIndex = cursor + 1 + eqCount;
+    if (closeEndIndex < scopeTo && text[closeEndIndex] === "]") {
+      let list = byLevel.get(eqCount);
+      if (!list) {
+        list = [];
+        byLevel.set(eqCount, list);
+      }
+      list.push(cursor);
+      // Advance to the closing `]` (minus 1 because loop increments cursor), so a shared `]` can start the next close token
+      cursor = closeEndIndex - 1;
+    }
+  }
+  return byLevel;
+}
+
+function findNextLuaCloseFromIndex(
+  closeIndex: Map<number, number[]>,
+  eqCount: number,
+  minPos: number
+): number {
+  const positions = closeIndex.get(eqCount);
+  if (!positions || positions.length === 0) return -1;
+  let low = 0;
+  let high = positions.length - 1;
+  let result = -1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    if (positions[mid] >= minPos) {
+      result = positions[mid];
+      high = mid - 1;
+    } else {
+      low = mid + 1;
+    }
+  }
+  return result;
+}
+
 export function addCodePairRanges(
   text: string,
   range: TextRange,
@@ -602,7 +749,7 @@ export function addCodePairRanges(
   let nestedBlockCloseFallback: Map<number, number> | null = null;
   let hasHaskellCommentClose = true;
   let haskellCloseFallback: Map<number, number> | null = null;
-  const failedLuaBlockLevels = new Set<number>();
+  let luaCloseIndex: Map<number, number[]> | null = null;
   let hasMultilineBacktickClose = true;
 
   for (let index = scope.from; index < scope.to; index += 1) {
@@ -678,6 +825,9 @@ export function addCodePairRanges(
           index = cachedEnd - 1;
           continue;
         }
+        // Unclosed `{-`: consume opener so `{` is not pushed onto bracketStack
+        index += 1;
+        continue;
       } else if (hasHaskellCommentClose) {
         const result = findNestedBlockCommentEnd(text, index, scope.to, "{", "-", "-", "}");
         if (result.closedEnd !== -1) {
@@ -686,6 +836,9 @@ export function addCodePairRanges(
         }
         hasHaskellCommentClose = false;
         haskellCloseFallback = result.fallbackCloseMap ?? new Map();
+        // Unclosed `{-`: consume opener so `{` is not pushed onto bracketStack
+        index += 1;
+        continue;
       }
     }
 
@@ -701,14 +854,26 @@ export function addCodePairRanges(
           eqCount += 1;
         }
         if (index + 3 + eqCount < scope.to && text[index + 3 + eqCount] === "[") {
-          if (!failedLuaBlockLevels.has(eqCount)) {
+          const searchStart = index + 4 + eqCount;
+          const closeLen = eqCount + 2;
+          let closePos: number;
+          if (luaCloseIndex !== null) {
+            closePos = findNextLuaCloseFromIndex(luaCloseIndex, eqCount, searchStart);
+          } else {
             const closeDelim = `]${"=".repeat(eqCount)}]`;
-            const closePos = text.indexOf(closeDelim, index + 4 + eqCount);
-            if (closePos !== -1 && closePos + closeDelim.length <= scope.to) {
-              index = closePos + closeDelim.length - 1;
-              continue;
+            const found = text.indexOf(closeDelim, searchStart);
+            if (found !== -1 && found + closeLen <= scope.to) {
+              closePos = found;
+            } else {
+              // Build a single scope-bounded index on first unclosed Lua block comment so
+              // repeated unclosed openers across distinct `=` levels stay O(N log N).
+              luaCloseIndex = buildLuaCloseIndex(text, searchStart, scope.to);
+              closePos = -1;
             }
-            failedLuaBlockLevels.add(eqCount);
+          }
+          if (closePos !== -1 && closePos + closeLen <= scope.to) {
+            index = closePos + closeLen - 1;
+            continue;
           }
         }
       }
