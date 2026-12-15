@@ -33,16 +33,27 @@ import {
   getItemEndLineIndex,
   getListExpansionRanges
 } from "./list";
-import { addSurroundingPairRanges, getDocumentInlineCodeSpans } from "./pairs";
+import {
+  addSurroundingPairRanges,
+  findContainingMultilineObsidianCommentRanges,
+  getDocumentInlineCodeSpans,
+  getDocumentObsidianComments,
+  isLineObsidianCommentDelimiter
+} from "./pairs";
 import { findContainingLatexRanges } from "./latex";
 
-function isParagraphBoundaryLine(context: DocumentContext, lineIndex: number): boolean {
+function isParagraphBoundaryLine(
+  context: DocumentContext,
+  lineIndex: number,
+  includeObsidianComments = true
+): boolean {
   if (lineIndex < 0 || lineIndex >= context.lines.length) return true;
   return (
     isBlankLine(context.lines[lineIndex].text) ||
     isLineInsideFence(context.fences, lineIndex) ||
     isLineInsideFrontmatter(context.frontmatter, lineIndex) ||
-    headingLevelAt(context, lineIndex) !== null
+    headingLevelAt(context, lineIndex) !== null ||
+    (includeObsidianComments && isLineObsidianCommentDelimiter(context, lineIndex))
   );
 }
 
@@ -55,7 +66,11 @@ function isStandaloneBlankLine(context: DocumentContext, lineIndex: number): boo
   );
 }
 
-function expandParagraph(context: DocumentContext, range: TextRange): TextRange | null {
+function expandParagraph(
+  context: DocumentContext,
+  range: TextRange,
+  includeObsidianComments = true
+): TextRange | null {
   const { text, lines } = context;
   if (lines.length === 0) return null;
   const startLine = lineNumberAt(text, range.from, lines);
@@ -71,7 +86,12 @@ function expandParagraph(context: DocumentContext, range: TextRange): TextRange 
     const blank = isBlankLine(lines[lineIndex].text);
     const standaloneBlank = blank && !insideFenceOrFm;
     if (!standaloneBlank) allBlank = false;
-    if (blank || insideFenceOrFm || headingLevelAt(context, lineIndex) !== null) {
+    if (
+      blank ||
+      insideFenceOrFm ||
+      headingLevelAt(context, lineIndex) !== null ||
+      (includeObsidianComments && isLineObsidianCommentDelimiter(context, lineIndex))
+    ) {
       hasBoundary = true;
     }
     if (!allBlank && hasBoundary) return null;
@@ -89,8 +109,13 @@ function expandParagraph(context: DocumentContext, range: TextRange): TextRange 
   if (hasBoundary) return null;
   let first = startLine;
   let last = endLine;
-  while (first > 0 && !isParagraphBoundaryLine(context, first - 1)) first -= 1;
-  while (last + 1 < lines.length && !isParagraphBoundaryLine(context, last + 1)) last += 1;
+  while (first > 0 && !isParagraphBoundaryLine(context, first - 1, includeObsidianComments)) first -= 1;
+  while (
+    last + 1 < lines.length &&
+    !isParagraphBoundaryLine(context, last + 1, includeObsidianComments)
+  ) {
+    last += 1;
+  }
   return { from: lines[first].start, to: lines[last].end };
 }
 
@@ -116,6 +141,8 @@ export function expandSelection(
   const headings = rules.heading ? getDocumentHeadings(context) : [];
   const headingIdx = rules.heading ? findHeadingIndexAtOrBefore(headings, lineIndex) : -1;
   const isOnHeadingLine = headingIdx !== -1 && headings[headingIdx].line === lineIndex;
+  const multilineCommentRanges =
+    rules.pairs && !fenceContext ? findContainingMultilineObsidianCommentRanges(context, current) : [];
   const headingRanges: TextRange[] = [];
   for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
     headingRanges.push(headings[idx].range);
@@ -151,10 +178,14 @@ export function expandSelection(
         ? getListExpansionRanges(context, listStructure, current, rules)
         : [];
     if (listRanges.some((range) => rangeContains(range, current))) {
-      candidates.push(...listRanges);
+      candidates.push(
+        ...(multilineCommentRanges.length > 0
+          ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+          : listRanges)
+      );
     } else if (rules.line) {
       candidates.push(getCodeLineRange(text, current));
-      candidates.push(expandParagraph(context, current));
+      candidates.push(expandParagraph(context, current, rules.pairs));
     }
   } else if (listStructure && listItem && currentLine) {
     const listRanges = getListExpansionRanges(context, listStructure, current, rules);
@@ -177,14 +208,19 @@ export function expandSelection(
                 itemContentScope,
                 true,
                 true,
-                getDocumentInlineCodeSpans(context)
+                getDocumentInlineCodeSpans(context),
+                getDocumentObsidianComments(context)
               )
             );
           }
           candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
       }
-      candidates.push(...listRanges);
+      candidates.push(
+        ...(multilineCommentRanges.length > 0
+          ? sortRangesInnermostFirst([...listRanges, ...multilineCommentRanges])
+          : listRanges)
+      );
     } else {
       if (rules.pairs && current.from !== current.to) {
         const containingSpan = getDocumentInlineCodeSpans(context).find((span) =>
@@ -206,7 +242,7 @@ export function expandSelection(
       }
       if (rules.line) {
         candidates.push(getCodeLineRange(text, current));
-        candidates.push(expandParagraph(context, current));
+        candidates.push(expandParagraph(context, current, rules.pairs));
       }
     }
   } else if (isOnHeadingLine && currentLine) {
@@ -222,7 +258,8 @@ export function expandSelection(
               headingLineScope,
               true,
               true,
-              getDocumentInlineCodeSpans(context)
+              getDocumentInlineCodeSpans(context),
+              getDocumentObsidianComments(context)
             )
           );
         }
@@ -231,10 +268,10 @@ export function expandSelection(
       candidates.push(headingLineScope);
     } else if (rules.line) {
       candidates.push(getCodeLineRange(text, current));
-      candidates.push(expandParagraph(context, current));
+      candidates.push(expandParagraph(context, current, rules.pairs));
     }
   } else {
-    const paragraphRange = expandParagraph(context, current);
+    const paragraphRange = expandParagraph(context, current, rules.pairs);
     const endOffset = current.to > current.from ? current.to - 1 : current.from;
     const isSingleLine = lineNumberAt(text, endOffset, context.lines) === lineIndex;
     if (current.from !== current.to && (paragraphRange !== null || isSingleLine)) {
@@ -250,7 +287,8 @@ export function expandSelection(
             paragraphScope,
             true,
             true,
-            getDocumentInlineCodeSpans(context)
+            getDocumentInlineCodeSpans(context),
+            getDocumentObsidianComments(context)
           )
         );
       }
@@ -261,11 +299,24 @@ export function expandSelection(
     }
     if (rules.line) {
       candidates.push(getCodeLineRange(text, current));
-      candidates.push(paragraphRange);
+    }
+    const blockCandidates: TextRange[] = [];
+    if (rules.line && paragraphRange) {
+      blockCandidates.push(paragraphRange);
+    }
+    if (multilineCommentRanges.length > 0) {
+      blockCandidates.push(...multilineCommentRanges);
+    }
+    if (blockCandidates.length > 0) {
+      candidates.push(...sortRangesInnermostFirst(blockCandidates));
     }
     if (listStructure) {
       candidates.push(...getContainingListRangesForNonItemLine(context, listStructure, current));
     }
+  }
+
+  if (multilineCommentRanges.length > 0) {
+    candidates.push(...multilineCommentRanges);
   }
 
   if (headingRanges.length > 0) {

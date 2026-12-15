@@ -57,6 +57,13 @@ export interface InlineCodeSpan {
   contentTo: number;
 }
 
+export interface ObsidianCommentRange {
+  from: number;
+  to: number;
+  innerRange: TextRange | null;
+  isMultiline: boolean;
+}
+
 export interface HeadingContext {
   line: number;
   level: number;
@@ -98,6 +105,7 @@ export interface DocumentContext {
   readonly fences: FenceContext[];
   readonly frontmatter: FrontmatterContext | null;
   inlineCodeSpans?: InlineCodeSpan[];
+  obsidianComments?: ObsidianCommentRange[];
   latexRanges?: TextRange[];
   headings?: HeadingContext[];
   listStructure?: ListStructure;

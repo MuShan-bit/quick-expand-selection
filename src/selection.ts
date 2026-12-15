@@ -12,6 +12,7 @@ export {
   type ListBlockNode,
   type ListItemNode,
   type ListStructure,
+  type ObsidianCommentRange,
   type SelectionRules,
   type SelectionState,
   type TextPosition,
