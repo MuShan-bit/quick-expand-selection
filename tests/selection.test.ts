@@ -1480,6 +1480,79 @@ test("refines inline code span flush on quote depth drop, list continuations, HT
     ),
     "`foo`"
   );
+
+  // 14. Multi-line HTML blocks nested inside list items/blockquotes terminate on dedented sibling/paragraph
+  for (const doc of [
+    "- parent\n  <div>\n  hello\n- sibling `$x$`",
+    "- parent\n  <!--\n  hello\n- sibling `$x$`",
+    "- parent\n  <!--\n  hello\n\n- sibling `$x$`"
+  ]) {
+    const s1 = expandSelection(doc, at(doc, "x"), allRules);
+    const s2 = expandSelection(doc, { anchor: s1.from, head: s1.to }, allRules);
+    assert.equal(selected(doc, s1), "$x$");
+    assert.equal(selected(doc, s2), "`$x$`");
+  }
+
+  for (const doc of [
+    "- parent\n  <div>\n  hello\npara `foo`",
+    "> - parent\n>   <div>\n>   hello\n> - sibling `foo`",
+    "> - parent\n>   <!--\n>   hello\n>\n> - sibling `foo`"
+  ]) {
+    assert.equal(selected(doc, expandSelection(doc, at(doc, "foo"), allRules)), "`foo`");
+  }
+
+  // 15. Cross-quoteDepth listStack isolation, col-0 blockquote exit, and nested callout inside list
+  const quoteOrderedAfterBullet = "- item 1\n\n>   1. foo `a\n> 2. bar $x$ and `b";
+  assert.equal(
+    selected(
+      quoteOrderedAfterBullet,
+      expandSelection(quoteOrderedAfterBullet, at(quoteOrderedAfterBullet, "x"), allRules)
+    ),
+    "$x$"
+  );
+
+  for (const doc of [
+    "1. item 1\n\n>    - foo `a\n> 2. bar $x$ and `b",
+    "1. item 1\n\n>    foo `a\n> 2. bar $x$ and `b"
+  ]) {
+    assert.notEqual(selected(doc, expandSelection(doc, at(doc, "x"), allRules)), "$x$");
+  }
+
+  const colZeroQuoteExitsList = "- Step 1\n\n>   quote\n\n    const s = `unclosed\npara $x$ and `b";
+  assert.equal(
+    selected(
+      colZeroQuoteExitsList,
+      expandSelection(colZeroQuoteExitsList, at(colZeroQuoteExitsList, "x"), allRules)
+    ),
+    "$x$"
+  );
+
+  for (const doc of [
+    "- Step 1\n  > [!note] Remember\n  > Some note\n\n\t- Substep `foo`",
+    "- Step 1\n\n  > [!note] Remember\n\n\t- Substep `foo`"
+  ]) {
+    assert.equal(selected(doc, expandSelection(doc, at(doc, "foo"), allRules)), "`foo`");
+  }
+
+  // 16. ATX headings and thematic breaks inside nested lists flush properly and preserve outer listStack
+  const nestedListHeading = "- l1\n  - l2 `a\n    # Heading $x$ and `b";
+  assert.equal(
+    selected(nestedListHeading, expandSelection(nestedListHeading, at(nestedListHeading, "x"), allRules)),
+    "$x$"
+  );
+
+  const nestedListBreak = "- l1\n  - l2 `a\n    ---\n    para $x$ and `b";
+  assert.equal(
+    selected(nestedListBreak, expandSelection(nestedListBreak, at(nestedListBreak, "x"), allRules)),
+    "$x$"
+  );
+
+  for (const doc of [
+    "- parent\n  # Heading `a`\n\n\t- child `foo`",
+    "- parent\n  ---\n\n\t- child `foo`"
+  ]) {
+    assert.equal(selected(doc, expandSelection(doc, at(doc, "foo"), allRules)), "`foo`");
+  }
 });
 
 test("selects full emoji grapheme clusters without splitting surrogate pairs or ZWJ sequences", () => {
