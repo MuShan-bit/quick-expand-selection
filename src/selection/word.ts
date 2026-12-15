@@ -127,9 +127,9 @@ const windowedGraphemeCache = new WeakMap<
 >();
 
 function isSafeGraphemeBoundaryCodeUnit(code: number): boolean {
-  // Printable ASCII (0x20..0x7E), Tab (0x09), and CJK Unified Ideographs (0x4E00..0x9FFF)
-  // have UAX #29 GCB=Other, Extended_Pictographic=No, InCB=None.
-  // Two adjacent code units from this set unconditionally form a grapheme cluster boundary (GB999)
+  // Printable ASCII (0x20..0x7E) and CJK Unified Ideographs (0x4E00..0x9FFF) have UAX #29
+  // GCB=Other, Extended_Pictographic=No, InCB=None; Tab (0x09) has GCB=Control (GB4/GB5).
+  // Two adjacent code units from this set unconditionally form a grapheme cluster boundary
   // and reset all stateful UAX #29 lookback automata (RI parity, ZWJ, Hangul, Indic).
   return (code >= 0x20 && code <= 0x7e) || code === 0x09 || (code >= 0x4e00 && code <= 0x9fff);
 }
@@ -446,12 +446,10 @@ function expandRunByGrapheme(
     }
 
     const leftWin = getGraphemeWindow(text, candidate.from, lineGraphemes, candidate.from, candidate.from + 1);
-    const rightWin = getGraphemeWindow(text, candidate.to - 1, lineGraphemes, candidate.to - 1, candidate.to);
-    if (!leftWin || !rightWin) return null;
+    if (!leftWin) return null;
 
     let fromIndex = findGraphemeIndex(leftWin.graphemes, candidate.from);
-    let toIndex = findGraphemeIndex(rightWin.graphemes, candidate.to - 1);
-    if (fromIndex === -1 || toIndex === -1) return null;
+    if (fromIndex === -1) return null;
 
     let leftStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
     while (true) {
@@ -466,6 +464,19 @@ function expandRunByGrapheme(
       }
       break;
     }
+    const from = leftWin.graphemes[fromIndex].from;
+
+    // Resolve rightWin and toIndex AFTER leftWin expansion so window aliasing (leftWin === rightWin)
+    // cannot leave toIndex stale when expandWindowLeft prepends graphemes.
+    const canReuseLeft =
+      candidate.to - 1 >= leftWin.winStart && candidate.to - 1 < leftWin.winEnd;
+    const rightWin = canReuseLeft
+      ? leftWin
+      : getGraphemeWindow(text, candidate.to - 1, lineGraphemes, candidate.to - 1, candidate.to);
+    if (!rightWin) return null;
+
+    let toIndex = findGraphemeIndex(rightWin.graphemes, candidate.to - 1);
+    if (toIndex === -1) return null;
 
     let rightStep = GRAPHEME_WINDOW_INITIAL_RADIUS;
     while (true) {
@@ -480,7 +491,6 @@ function expandRunByGrapheme(
       break;
     }
 
-    const from = leftWin.graphemes[fromIndex].from;
     const to = rightWin.graphemes[toIndex].to;
     return from === candidate.from && to === candidate.to ? null : { from, to };
   }

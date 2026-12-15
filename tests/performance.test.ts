@@ -418,6 +418,62 @@ test("windowed grapheme segmentation on long single lines matches full-line Intl
     { ...allRules, pairs: false }
   );
   assert.ok(mixedExpanded.from <= 100 && mixedExpanded.to >= 6000);
+
+  // Regression: >4096 non-BMP word run with leftWin === rightWin window aliasing must not stale toIndex
+  const aliasEmojis = "😀".repeat(4000);
+  const aliasA1 = "a".repeat(600);
+  const aliasNonBmp = "𠀀".repeat(2200); // 4400 code units (>4096), no safe split points
+  const aliasA2 = "a".repeat(100);
+  const aliasText = `xy${aliasEmojis}!${aliasA1}${aliasNonBmp}${aliasA2}! end`;
+  const aliasRunStart = aliasText.indexOf(aliasA1);
+  const aliasExpectedEnd = aliasRunStart + aliasA1.length + aliasNonBmp.length + aliasA2.length;
+  const aliasExpanded = expandSelection(
+    aliasText,
+    { anchor: aliasRunStart + 550, head: aliasRunStart + aliasA1.length + aliasNonBmp.length - 10 },
+    allRules
+  );
+  assert.deepEqual(aliasExpanded, { from: aliasRunStart, to: aliasExpectedEnd });
+
+  // CJK word segmentation & EOF cursor on a >4096-char single line without trailing newline
+  const cjkLongLine = `${"测试性能优化文本".repeat(600)} 快速扩选功能测试🚀`;
+  const cjkTargetOffset = cjkLongLine.indexOf("扩选");
+  const cjkWinCtx = createDocumentContext(cjkLongLine);
+  const cjkFullCtx = createDocumentContext(cjkLongLine);
+  cjkFullCtx.lineGraphemes.set(
+    0,
+    [...fullSegmenter.segment(cjkLongLine)].map((item) => ({
+      from: item.index,
+      to: item.index + item.segment.length,
+      segment: item.segment
+    }))
+  );
+  for (const offset of [cjkTargetOffset, cjkLongLine.length]) {
+    let wSel: SelectionState = { anchor: offset, head: offset };
+    let fSel: SelectionState = { anchor: offset, head: offset };
+    for (let step = 0; step < 4; step += 1) {
+      const wNext = expandSelection(cjkLongLine, wSel, allRules, cjkWinCtx);
+      const fNext = expandSelection(cjkLongLine, fSel, allRules, cjkFullCtx);
+      assert.deepEqual(wNext, fNext, `CJK/EOF offset ${offset} step ${step} mismatch`);
+      wSel = { anchor: wNext.from, head: wNext.to };
+      fSel = { anchor: fNext.from, head: fNext.to };
+    }
+  }
+
+  // Fallback parity when Intl.Segmenter is unavailable on a >4096-char line
+  const intlObject = Intl as unknown as { Segmenter?: unknown };
+  const originalSegmenter = intlObject.Segmenter;
+  try {
+    intlObject.Segmenter = undefined;
+    const fallbackLine = `${"alpha beta ".repeat(500)}foo𝐀𝐁bar 🚀`;
+    const mathPos = fallbackLine.indexOf("𝐀") + 1;
+    const emojiPos = fallbackLine.indexOf("🚀") + 1;
+    const mathExpanded = expandSelection(fallbackLine, { anchor: mathPos, head: mathPos }, allRules);
+    assert.equal(fallbackLine.slice(mathExpanded.from, mathExpanded.to), "foo𝐀𝐁bar");
+    const emojiExpanded = expandSelection(fallbackLine, { anchor: emojiPos, head: emojiPos }, allRules);
+    assert.equal(fallbackLine.slice(emojiExpanded.from, emojiExpanded.to), "🚀");
+  } finally {
+    intlObject.Segmenter = originalSegmenter;
+  }
 });
 
 test("windowed grapheme segmentation keeps 400KB single-line collapsed cursor expand fast", () => {
