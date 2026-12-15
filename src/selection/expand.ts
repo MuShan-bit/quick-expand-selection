@@ -1,8 +1,12 @@
 import {
   DEFAULT_RULES,
+  DEFAULT_SELECTION_OPTIONS,
   getSelectionRange,
+  normalizeSelectionOptions,
   normalizeSelectionRules,
+  parseCustomPairs,
   type DocumentContext,
+  type SelectionOptions,
   type SelectionRules,
   type SelectionState,
   type TextRange
@@ -47,6 +51,7 @@ import {
 } from "./blockquote";
 import { getDocumentTableStructure, getTableExpansionRanges } from "./table";
 import {
+  addCustomPairRanges,
   addSurroundingPairRanges,
   findContainingMultilineObsidianCommentRanges,
   getDocumentInlineCodeSpans,
@@ -178,9 +183,12 @@ export function expandSelection(
   text: string,
   selection: SelectionState,
   inputRules: Partial<SelectionRules> = DEFAULT_RULES,
-  sharedContext?: DocumentContext
+  sharedContext?: DocumentContext,
+  inputOptions: Partial<SelectionOptions> = DEFAULT_SELECTION_OPTIONS
 ): TextRange {
   const rules = normalizeSelectionRules(inputRules);
+  const options = normalizeSelectionOptions(inputOptions);
+  const customPairs = rules.pairs ? parseCustomPairs(options.customPairs) : [];
   const current = normalizeRange(getSelectionRange(selection), text.length);
   const context =
     sharedContext && sharedContext.text === text ? sharedContext : createDocumentContext(text);
@@ -221,7 +229,24 @@ export function expandSelection(
       : [];
   const headingRanges: TextRange[] = [];
   for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
-    headingRanges.push(headings[idx].range);
+    const heading = headings[idx];
+    if (options.headingTrailingBlankLines === "exclude") {
+      if (rangeContains(heading.trimmedRange, current)) {
+        headingRanges.push(heading.trimmedRange);
+      } else {
+        headingRanges.push(heading.range);
+      }
+    } else if (options.headingTrailingBlankLines === "two-stage") {
+      if (
+        heading.trimmedRange.to < heading.range.to &&
+        rangeContains(heading.trimmedRange, current)
+      ) {
+        headingRanges.push(heading.trimmedRange);
+      }
+      headingRanges.push(heading.range);
+    } else {
+      headingRanges.push(heading.range);
+    }
   }
 
   if (current.from === current.to) {
@@ -237,6 +262,10 @@ export function expandSelection(
       }
     }
     const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
+    if (customPairs.length > 0) {
+      codePairs.push(...addCustomPairRanges(text, codeScope, current, customPairs));
+      sortRangesInnermostFirst(codePairs);
+    }
     const codeLine = getCodeLineRange(text, current);
     const inlinePairs = codeLine
       ? codePairs.filter((pair) => rangeContains(codeLine, pair))
@@ -263,7 +292,17 @@ export function expandSelection(
       }
       if (rules.pairs) {
         candidates.push(
-          ...addSurroundingPairRanges(text, current, true, frontmatterInfo.inlineScope, false, false)
+          ...addSurroundingPairRanges(
+            text,
+            current,
+            true,
+            frontmatterInfo.inlineScope,
+            false,
+            false,
+            undefined,
+            undefined,
+            customPairs
+          )
         );
       }
       candidates.push(expandWordRun(text, current, context.lineGraphemes));
@@ -279,7 +318,19 @@ export function expandSelection(
     }
     candidates.push(
       ...sortRangesInnermostFirst([
-        ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
+        ...(rules.pairs
+          ? addSurroundingPairRanges(
+              text,
+              current,
+              false,
+              latexScope,
+              true,
+              true,
+              undefined,
+              undefined,
+              customPairs
+            )
+          : []),
         ...latexRanges
       ])
     );
@@ -333,7 +384,8 @@ export function expandSelection(
             false,
             true,
             getDocumentInlineCodeSpans(context),
-            getDocumentObsidianComments(context)
+            getDocumentObsidianComments(context),
+            customPairs
           )
         : [];
       const cellSentences = rules.sentence
@@ -388,7 +440,8 @@ export function expandSelection(
                 true,
                 true,
                 getDocumentInlineCodeSpans(context),
-                getDocumentObsidianComments(context)
+                getDocumentObsidianComments(context),
+                customPairs
               )
             : [];
           const itemSentences = rules.sentence
@@ -477,7 +530,8 @@ export function expandSelection(
                 true,
                 true,
                 getDocumentInlineCodeSpans(context),
-                getDocumentObsidianComments(context)
+                getDocumentObsidianComments(context),
+                customPairs
               )
             : [];
         const singleLineQuoteSentences: TextRange[] = [];
@@ -599,7 +653,8 @@ export function expandSelection(
               true,
               true,
               getDocumentInlineCodeSpans(context),
-              getDocumentObsidianComments(context)
+              getDocumentObsidianComments(context),
+              customPairs
             )
           : [];
         let headingSentences: TextRange[] = [];
@@ -651,7 +706,8 @@ export function expandSelection(
             true,
             true,
             getDocumentInlineCodeSpans(context),
-            getDocumentObsidianComments(context)
+            getDocumentObsidianComments(context),
+            customPairs
           )
         : [];
       const sentenceRanges = rules.sentence

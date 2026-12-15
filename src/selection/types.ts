@@ -23,6 +23,19 @@ export interface SelectionRules {
   heading: boolean;
 }
 
+export type HeadingTrailingBlankLinesStrategy = "include" | "exclude" | "two-stage";
+
+export interface CustomPairDelimiter {
+  open: string;
+  close: string;
+}
+
+export interface SelectionOptions {
+  structuredShrink: boolean;
+  headingTrailingBlankLines: HeadingTrailingBlankLinesStrategy;
+  customPairs: string;
+}
+
 export interface SelectionState {
   anchor: number;
   head: number;
@@ -80,6 +93,7 @@ export interface HeadingContext {
   line: number;
   level: number;
   range: TextRange;
+  trimmedRange: TextRange;
   parentIndex: number;
 }
 
@@ -187,6 +201,12 @@ export const DEFAULT_RULES: SelectionRules = {
   heading: true
 };
 
+export const DEFAULT_SELECTION_OPTIONS: SelectionOptions = {
+  structuredShrink: false,
+  headingTrailingBlankLines: "include",
+  customPairs: ""
+};
+
 export function getSelectionRange(selection: SelectionState): TextRange {
   return {
     from: Math.min(selection.anchor, selection.head),
@@ -196,6 +216,69 @@ export function getSelectionRange(selection: SelectionState): TextRange {
 
 export function getDefaultSelectionRules(): SelectionRules {
   return { ...DEFAULT_RULES };
+}
+
+export function getDefaultSelectionOptions(): SelectionOptions {
+  return { ...DEFAULT_SELECTION_OPTIONS };
+}
+
+export function isHeadingTrailingBlankLinesStrategy(
+  value: unknown
+): value is HeadingTrailingBlankLinesStrategy {
+  return value === "include" || value === "exclude" || value === "two-stage";
+}
+
+export function normalizeSelectionOptions(
+  input?: Partial<Record<keyof SelectionOptions, unknown>> | null
+): SelectionOptions {
+  const options = getDefaultSelectionOptions();
+  if (!input) return options;
+  if (typeof input.structuredShrink === "boolean") {
+    options.structuredShrink = input.structuredShrink;
+  }
+  if (isHeadingTrailingBlankLinesStrategy(input.headingTrailingBlankLines)) {
+    options.headingTrailingBlankLines = input.headingTrailingBlankLines;
+  }
+  if (typeof input.customPairs === "string") {
+    options.customPairs = input.customPairs;
+  }
+  return options;
+}
+
+export function parseCustomPairs(raw?: string | null): CustomPairDelimiter[] {
+  if (!raw || typeof raw !== "string") return [];
+  const entries = raw.split(/[,;\n\r]+/u);
+  const seen = new Set<string>();
+  const pairs: CustomPairDelimiter[] = [];
+
+  for (const rawEntry of entries) {
+    const entry = rawEntry.trim();
+    if (!entry) continue;
+
+    let open = "";
+    let close = "";
+    const ellipsisMatch = entry.match(/^(.+?)(?:\.\.\.|…)(.+)$/u);
+    if (ellipsisMatch) {
+      open = ellipsisMatch[1].trim();
+      close = ellipsisMatch[2].trim();
+    } else {
+      const parts = entry.split(/\s+/u).filter(Boolean);
+      if (parts.length === 2) {
+        open = parts[0];
+        close = parts[1];
+      }
+    }
+
+    if (!open || !close || /[\r\n]/u.test(open) || /[\r\n]/u.test(close)) continue;
+    const key = `${open}\0${close}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    pairs.push({ open, close });
+  }
+
+  // Prefer longer delimiters first so e.g. `{{...}}` / `<%...%>` are checked alongside `{...}` / `<...>`
+  pairs.sort((a, b) => b.open.length + b.close.length - (a.open.length + a.close.length));
+  return pairs;
 }
 
 export function normalizeSelectionRules(

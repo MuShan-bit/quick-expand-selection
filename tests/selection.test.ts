@@ -2,11 +2,16 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   expandSelection,
+  getDefaultSelectionOptions,
   getDefaultSelectionRules,
   getSelectionRange,
+  normalizeSelectionOptions,
   normalizeSelectionRules,
   offsetToPosition,
+  parseCustomPairs,
   positionToOffset,
+  shrinkSelection,
+  type SelectionOptions,
   type SelectionRules,
   type SelectionState
 } from "../src/selection";
@@ -3981,4 +3986,202 @@ test("expands sentences cleanly across English, CJK, quotes, abbreviations, vers
   // Inline code wrapped in bold at sentence end splits cleanly
   const boldCodeSent = "Run **`code.`** Next.";
   assert.ok(expandWith(boldCodeSent, boldCodeSent.indexOf("Run"), sentenceRules).includes("Run **`code.`**"));
+});
+
+test("supports heading trailing blank-line strategies (include, exclude, two-stage)", () => {
+  const doc = [
+    "# Section One",
+    "",
+    "Paragraph body.",
+    "",
+    "",
+    "# Section Two",
+    "",
+    "Next body."
+  ].join("\n");
+
+  const expandWithOpts = (pos: number, options: Partial<SelectionOptions>): string[] => {
+    const steps: string[] = [];
+    let state: SelectionState = { anchor: pos, head: pos };
+    for (let i = 0; i < 10; i += 1) {
+      const next = expandSelection(doc, state, allRules, undefined, options);
+      if (next.from === state.anchor && next.to === state.head) break;
+      steps.push(selected(doc, next));
+      state = { anchor: next.from, head: next.to };
+    }
+    return steps;
+  };
+
+  const pos = doc.indexOf("body");
+  const trimmedSection = "# Section One\n\nParagraph body.";
+  const fullSection = "# Section One\n\nParagraph body.\n\n";
+
+  // Default ("include"): includes trailing blank lines before next heading
+  const includeSteps = expandWithOpts(pos, { headingTrailingBlankLines: "include" });
+  assert.ok(!includeSteps.includes(trimmedSection));
+  assert.ok(includeSteps.includes(fullSection));
+
+  // "exclude": trims trailing blank lines from heading section
+  const excludeSteps = expandWithOpts(pos, { headingTrailingBlankLines: "exclude" });
+  assert.ok(excludeSteps.includes(trimmedSection));
+  assert.ok(!excludeSteps.includes(fullSection));
+
+  // "two-stage": selects trimmed section first, then full section with trailing blank lines
+  const twoStageSteps = expandWithOpts(pos, { headingTrailingBlankLines: "two-stage" });
+  const trimmedIdx = twoStageSteps.indexOf(trimmedSection);
+  const fullIdx = twoStageSteps.indexOf(fullSection);
+  assert.ok(trimmedIdx !== -1 && fullIdx !== -1 && trimmedIdx < fullIdx);
+
+  // Nested headings in two-stage mode
+  const nestedDoc = "# Parent\n\n## Child\n\nChild body.\n\n# Sibling";
+  const nestedSteps: string[] = [];
+  let nestedState: SelectionState = { anchor: nestedDoc.indexOf("body"), head: nestedDoc.indexOf("body") };
+  for (let i = 0; i < 12; i += 1) {
+    const next = expandSelection(nestedDoc, nestedState, allRules, undefined, {
+      headingTrailingBlankLines: "two-stage"
+    });
+    if (next.from === nestedState.anchor && next.to === nestedState.head) break;
+    nestedSteps.push(selected(nestedDoc, next));
+    nestedState = { anchor: next.from, head: next.to };
+  }
+  assert.ok(nestedSteps.indexOf("## Child\n\nChild body.") < nestedSteps.indexOf("## Child\n\nChild body.\n"));
+  assert.ok(
+    nestedSteps.indexOf("# Parent\n\n## Child\n\nChild body.") <
+      nestedSteps.indexOf("# Parent\n\n## Child\n\nChild body.\n")
+  );
+});
+
+test("supports custom paired delimiters in prose, nested expressions, and fenced code blocks", () => {
+  // Parser handles ellipsis, space-separated, comma/semicolon/newline separators, and ignores invalid entries
+  assert.deepEqual(parseCustomPairs("<...>, {{...}};\n::...::\n<% %>\ninvalid\n"), [
+    { open: "{{", close: "}}" },
+    { open: "::", close: "::" },
+    { open: "<%", close: "%>" },
+    { open: "<", close: ">" }
+  ]);
+
+  // Options normalization defaults cleanly for backward compatibility
+  assert.deepEqual(normalizeSelectionOptions(null), getDefaultSelectionOptions());
+  assert.deepEqual(
+    normalizeSelectionOptions({
+      structuredShrink: "yes" as unknown as boolean,
+      headingTrailingBlankLines: "bogus" as unknown as "include",
+      customPairs: 123 as unknown as string
+    }),
+    getDefaultSelectionOptions()
+  );
+
+  const customOpts: Partial<SelectionOptions> = {
+    customPairs: "<...>, {{...}}, ::...::, <%...%>"
+  };
+
+  const expandWithOpts = (doc: string, pos: number, opts: Partial<SelectionOptions> = customOpts): string[] => {
+    const steps: string[] = [];
+    let state: SelectionState = { anchor: pos, head: pos };
+    for (let i = 0; i < 10; i += 1) {
+      const next = expandSelection(doc, state, allRules, undefined, opts);
+      if (next.from === state.anchor && next.to === state.head) break;
+      steps.push(selected(doc, next));
+      state = { anchor: next.from, head: next.to };
+    }
+    return steps;
+  };
+
+  // Mustache / Templater double-braces without broken half-brace step
+  const mustacheDoc = "Hello {{user name}} world";
+  assert.deepEqual(expandWithOpts(mustacheDoc, mustacheDoc.indexOf("user")), [
+    "user",
+    "user name",
+    "{{user name}}",
+    " {{user name}} ",
+    mustacheDoc
+  ]);
+
+  // Nested custom asymmetric delimiters (`{{outer {{inner}}}}`)
+  const nestedMustache = "Wrap {{outer {{inner}}}} end";
+  const nestedSteps = expandWithOpts(nestedMustache, nestedMustache.indexOf("inner"));
+  assert.ok(nestedSteps.includes("{{inner}}"));
+  assert.ok(nestedSteps.includes("outer {{inner}}"));
+  assert.ok(nestedSteps.includes("{{outer {{inner}}}}"));
+
+  // Templater `<%...%>` and Dataview symmetric `::...::` and HTML `<...>`
+  const templateDoc = "Run <% tp.date.now() %> and ::inline note:: and <span class='x'>ok</span>.";
+  const tpSteps = expandWithOpts(templateDoc, templateDoc.indexOf("date"));
+  assert.ok(tpSteps.includes(" tp.date.now() "));
+  assert.ok(tpSteps.includes("<% tp.date.now() %>"));
+
+  const dvSteps = expandWithOpts(templateDoc, templateDoc.indexOf("inline"));
+  assert.ok(dvSteps.includes("inline note"));
+  assert.ok(dvSteps.includes("::inline note::"));
+
+  const tagSteps = expandWithOpts(templateDoc, templateDoc.indexOf("span"));
+  assert.ok(tagSteps.includes("span class='x'"));
+  assert.ok(tagSteps.includes("<span class='x'>"));
+
+  // Respects inline code isolation and rules.pairs: false
+  const codeIsolated = "Code `{{not custom}}` outside {{real value}}.";
+  assert.deepEqual(expandWithOpts(codeIsolated, codeIsolated.indexOf("real")).slice(0, 3), [
+    "real",
+    "real value",
+    "{{real value}}"
+  ]);
+  const noPairsResult = expandSelection(
+    mustacheDoc,
+    at(mustacheDoc, "user"),
+    { ...allRules, pairs: false },
+    undefined,
+    customOpts
+  );
+  assert.notEqual(selected(mustacheDoc, noPairsResult), "user name");
+
+  // Works inside fenced code blocks too
+  const fencedTemplate = "```jinja\nHello {{ title }}\n```";
+  const fencedSteps = expandWithOpts(fencedTemplate, fencedTemplate.indexOf("title"));
+  assert.ok(fencedSteps.includes(" title "));
+  assert.ok(fencedSteps.includes("{{ title }}"));
+});
+
+test("shrinkSelection peels structural layers inward without history and returns null at innermost token", () => {
+  // Bold Markdown: **bold** -> bold -> null
+  const boldDoc = "Prefix **bold** suffix";
+  const bold1 = shrinkSelection(boldDoc, at(boldDoc, "**bold**"), allRules);
+  assert.ok(bold1);
+  assert.equal(selected(boldDoc, bold1), "bold");
+  assert.equal(shrinkSelection(boldDoc, { anchor: bold1.from, head: bold1.to }, allRules), null);
+
+  // Parentheses and outer whitespace: " (foo bar) " -> "(foo bar)" -> "foo bar" -> "foo" -> null
+  const parenDoc = "Start (foo bar) end";
+  const p1 = shrinkSelection(parenDoc, at(parenDoc, " (foo bar) "), allRules);
+  assert.equal(selected(parenDoc, p1!), "(foo bar)");
+  const p2 = shrinkSelection(parenDoc, { anchor: p1!.from, head: p1!.to }, allRules);
+  assert.equal(selected(parenDoc, p2!), "foo bar");
+  const p3 = shrinkSelection(parenDoc, { anchor: p2!.from, head: p2!.to }, allRules);
+  assert.equal(selected(parenDoc, p3!), "foo");
+  assert.equal(shrinkSelection(parenDoc, { anchor: p3!.from, head: p3!.to }, allRules), null);
+
+  // Cmd+L full-line selection with trailing newline peels newline -> content -> word
+  const lineDoc = "  - [x] buy milk\nNext line";
+  const l1 = shrinkSelection(lineDoc, at(lineDoc, "  - [x] buy milk\n"), allRules);
+  assert.equal(selected(lineDoc, l1!), "  - [x] buy milk");
+  const l2 = shrinkSelection(lineDoc, { anchor: l1!.from, head: l1!.to }, allRules);
+  assert.equal(selected(lineDoc, l2!), "- [x] buy milk");
+  const l3 = shrinkSelection(lineDoc, { anchor: l2!.from, head: l2!.to }, allRules);
+  assert.equal(selected(lineDoc, l3!), "buy milk");
+
+  // Unmatched outer-looking brackets `(a) + (b)` must NOT peel into broken `a) + (b`
+  const multiParen = "(a) + (b)";
+  const mp1 = shrinkSelection(multiParen, at(multiParen, "(a) + (b)"), allRules);
+  assert.ok(mp1);
+  assert.notEqual(selected(multiParen, mp1), "a) + (b");
+  assert.equal(selected(multiParen, mp1), "(a)");
+
+  // Empty 2-char pair `()` returns null (collapses directly to cursor)
+  assert.equal(shrinkSelection("()", { anchor: 0, head: 2 }, allRules), null);
+
+  // Respects customPairs during structured shrink
+  const customDoc = "Hello {{user name}}!";
+  const c1 = shrinkSelection(customDoc, at(customDoc, "{{user name}}"), allRules, undefined, {
+    customPairs: "{{...}}"
+  });
+  assert.equal(selected(customDoc, c1!), "user name");
 });

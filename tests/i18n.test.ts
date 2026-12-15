@@ -11,9 +11,20 @@ function assertCompleteLocale(locale: LocaleStrings): void {
     assert.ok(rule.description.length > 0);
   }
   assert.ok(locale.settings.heading.length > 0);
+  assert.ok(locale.settings.advancedHeading.length > 0);
   assert.ok(locale.settings.descriptionName.length > 0);
   assert.ok(locale.settings.description.length > 0);
   assert.ok(locale.settings.aliases.length > 0);
+  assert.ok(locale.settings.structuredShrink.length > 0);
+  assert.ok(locale.settings.structuredShrinkDescription.length > 0);
+  assert.ok(locale.settings.headingTrailingBlankLines.length > 0);
+  assert.ok(locale.settings.headingTrailingBlankLinesDescription.length > 0);
+  assert.ok(locale.settings.headingTrailingBlankLinesOptions.include.length > 0);
+  assert.ok(locale.settings.headingTrailingBlankLinesOptions.exclude.length > 0);
+  assert.ok(locale.settings.headingTrailingBlankLinesOptions["two-stage"].length > 0);
+  assert.ok(locale.settings.customPairs.length > 0);
+  assert.ok(locale.settings.customPairsDescription.length > 0);
+  assert.ok(locale.settings.customPairsPlaceholder.length > 0);
   assert.ok(locale.settings.resetHistory.length > 0);
   assert.ok(locale.settings.resetHistoryDescription.length > 0);
   assert.ok(locale.settings.resetButton.length > 0);

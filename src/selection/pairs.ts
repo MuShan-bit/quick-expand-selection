@@ -1,4 +1,5 @@
 import type {
+  CustomPairDelimiter,
   DocumentContext,
   FenceContext,
   FrontmatterContext,
@@ -754,12 +755,27 @@ function addAsymmetricPairRanges(
   range: TextRange,
   skippedSpans: readonly TextRange[] = [],
   includeMarkdownLinks = false,
-  tagExcludedSpans?: TextRange[]
+  tagExcludedSpans?: TextRange[],
+  customPairs?: readonly CustomPairDelimiter[]
 ): TextRange[] {
   const ranges: TextRange[] = [];
   const stack: Array<{ opening: string; index: number }> = [];
   // Maps offset immediately after `]` to the matching `[` openIndex for Markdown links/images
   const bracketOpenByAfterClose = new Map<number, number>();
+  const doubledCustomOpenings = new Set<string>();
+  if (customPairs) {
+    for (const pair of customPairs) {
+      if (
+        pair.open.length === 2 &&
+        pair.close.length === 2 &&
+        pair.open[0] === pair.open[1] &&
+        pair.close[0] === pair.close[1] &&
+        ASYMMETRIC_CLOSING_TO_OPENING[pair.close[0]] === pair.open[0]
+      ) {
+        doubledCustomOpenings.add(pair.open[0]);
+      }
+    }
+  }
   let spanIndex = 0;
 
   for (let index = scope.from; index < scope.to; index += 1) {
@@ -827,6 +843,30 @@ function addAsymmetricPairRanges(
           if (rangeContains(embedOuter, range)) ranges.push(embedOuter);
         }
         break;
+      }
+
+      // Skip half-delimiter matches when a doubled custom pair (e.g. `{{...}}`) covers both chars
+      if (doubledCustomOpenings.has(opening)) {
+        const isInnerOfDoubled =
+          openIndex > scope.from &&
+          index + 1 < scope.to &&
+          text[openIndex - 1] === opening &&
+          text[index + 1] === character;
+        if (isInnerOfDoubled) {
+          if (openIndex + 1 < index) {
+            const inner = { from: openIndex + 1, to: index };
+            if (rangeContains(inner, range)) ranges.push(inner);
+          }
+          break;
+        }
+        const isOuterOfDoubled =
+          openIndex + 1 < index &&
+          text[openIndex + 1] === opening &&
+          text[index - 1] === character;
+        if (isOuterOfDoubled) {
+          pushPairWithInner(ranges, openIndex, openIndex + 2, index - 1, index + 1, range);
+          break;
+        }
       }
 
       pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
@@ -1208,6 +1248,92 @@ function getOverlappingSpans<T extends TextRange>(
   return overlapping;
 }
 
+function isSingleRepeatedChar(token: string): boolean {
+  if (token.length === 0) return false;
+  const ch = token[0];
+  for (let i = 1; i < token.length; i += 1) {
+    if (token[i] !== ch) return false;
+  }
+  return true;
+}
+
+export function addCustomPairRanges(
+  text: string,
+  scope: TextRange,
+  range: TextRange,
+  customPairs: readonly CustomPairDelimiter[],
+  skippedSpans: readonly TextRange[] = []
+): TextRange[] {
+  if (customPairs.length === 0 || scope.from >= scope.to) return [];
+  const ranges: TextRange[] = [];
+
+  for (const { open, close } of customPairs) {
+    const openLen = open.length;
+    const closeLen = close.length;
+    if (openLen === 0 || closeLen === 0) continue;
+
+    if (open === close) {
+      const uniform = isSingleRepeatedChar(open);
+      const ch = open[0];
+      let openPos = -1;
+      let spanIndex = 0;
+
+      for (let pos = scope.from; pos + openLen <= scope.to; pos += 1) {
+        while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= pos) {
+          spanIndex += 1;
+        }
+        if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= pos) {
+          pos = skippedSpans[spanIndex].to - 1;
+          spanIndex += 1;
+          continue;
+        }
+        if (!text.startsWith(open, pos) || isEscaped(text, pos)) continue;
+        if (uniform) {
+          if (pos > scope.from && text[pos - 1] === ch) continue;
+          if (pos + openLen < scope.to && text[pos + openLen] === ch) continue;
+        }
+        if (openPos === -1) {
+          openPos = pos;
+          pos += openLen - 1;
+        } else {
+          pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + openLen, range);
+          openPos = -1;
+          pos += openLen - 1;
+        }
+      }
+    } else {
+      const stack: number[] = [];
+      let spanIndex = 0;
+
+      for (let pos = scope.from; pos < scope.to; pos += 1) {
+        while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= pos) {
+          spanIndex += 1;
+        }
+        if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= pos) {
+          pos = skippedSpans[spanIndex].to - 1;
+          spanIndex += 1;
+          continue;
+        }
+        if (isEscaped(text, pos)) continue;
+
+        if (pos + openLen <= scope.to && text.startsWith(open, pos)) {
+          stack.push(pos);
+          pos += openLen - 1;
+          continue;
+        }
+
+        if (stack.length > 0 && pos + closeLen <= scope.to && text.startsWith(close, pos)) {
+          const openPos = stack.pop()!;
+          pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
+          pos += closeLen - 1;
+        }
+      }
+    }
+  }
+
+  return ranges;
+}
+
 export function addSurroundingPairRanges(
   text: string,
   range: TextRange,
@@ -1216,10 +1342,15 @@ export function addSurroundingPairRanges(
   skipListMarker = true,
   includeInlineCode = true,
   documentInlineCodeSpans?: readonly InlineCodeSpan[],
-  documentObsidianComments?: readonly ObsidianCommentRange[]
+  documentObsidianComments?: readonly ObsidianCommentRange[],
+  customPairs?: readonly CustomPairDelimiter[]
 ): TextRange[] {
   if (!includeMarkdownDelimiters) {
-    return sortRangesInnermostFirst(addAsymmetricPairRanges(text, scope, range, [], false));
+    const base = addAsymmetricPairRanges(text, scope, range, [], false, undefined, customPairs);
+    if (customPairs && customPairs.length > 0) {
+      base.push(...addCustomPairRanges(text, scope, range, customPairs, []));
+    }
+    return sortRangesInnermostFirst(base);
   }
 
   const inlineCodeSpans = includeInlineCode
@@ -1254,11 +1385,15 @@ export function addSurroundingPairRanges(
     range,
     outerSkippedSpans,
     includeInlineCode,
-    includeInlineCode ? tagExcludedSpans : undefined
+    includeInlineCode ? tagExcludedSpans : undefined,
+    customPairs
   );
   ranges.push(
     ...addInlineMarkdownDelimiterRanges(text, scope, range, outerSkippedSpans, skipListMarker)
   );
+  if (customPairs && customPairs.length > 0) {
+    ranges.push(...addCustomPairRanges(text, scope, range, customPairs, outerSkippedSpans));
+  }
 
   if (includeInlineCode) {
     const allTagSkipped =
@@ -1297,7 +1432,8 @@ export function addSurroundingPairRanges(
             false,
             true,
             documentInlineCodeSpans,
-            []
+            [],
+            customPairs
           )
         );
       }
@@ -1317,7 +1453,19 @@ export function addSurroundingPairRanges(
       to: containingInlineCode.contentTo
     };
     if (contentScope.from < contentScope.to) {
-      ranges.push(...addSurroundingPairRanges(text, range, true, contentScope, false, false));
+      ranges.push(
+        ...addSurroundingPairRanges(
+          text,
+          range,
+          true,
+          contentScope,
+          false,
+          false,
+          undefined,
+          undefined,
+          customPairs
+        )
+      );
     }
   }
 

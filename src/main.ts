@@ -1,8 +1,12 @@
 import { Editor, Notice, Plugin } from "obsidian";
 import { createEditorAdapter } from "./adapter";
 import {
+  getDefaultSelectionOptions,
   getDefaultSelectionRules,
+  normalizeSelectionOptions,
   normalizeSelectionRules,
+  type HeadingTrailingBlankLinesStrategy,
+  type SelectionOptions,
   type SelectionRules
 } from "./selection";
 import {
@@ -14,17 +18,22 @@ import {
 import { QuickExpandSelectionSettingTab } from "./settings";
 import { getLocaleStrings } from "./i18n";
 
-interface QuickExpandSelectionSettings {
+export interface QuickExpandSelectionSettings extends SelectionOptions {
   rules: SelectionRules;
+  structuredShrink: boolean;
+  headingTrailingBlankLines: HeadingTrailingBlankLinesStrategy;
+  customPairs: string;
 }
 
 const DEFAULT_SETTINGS: QuickExpandSelectionSettings = {
-  rules: getDefaultSelectionRules()
+  rules: getDefaultSelectionRules(),
+  ...getDefaultSelectionOptions()
 };
 
 export default class QuickExpandSelectionPlugin extends Plugin {
   override settings: QuickExpandSelectionSettings = {
-    rules: getDefaultSelectionRules()
+    rules: getDefaultSelectionRules(),
+    ...getDefaultSelectionOptions()
   };
   private historyByEditor = new WeakMap<Editor, EditorHistory>();
 
@@ -59,7 +68,7 @@ export default class QuickExpandSelectionPlugin extends Plugin {
     const saved = (await this.loadData()) as Partial<QuickExpandSelectionSettings> | null;
     this.settings = {
       ...DEFAULT_SETTINGS,
-      ...saved,
+      ...normalizeSelectionOptions(saved),
       rules: normalizeSelectionRules(saved?.rules)
     };
   }
@@ -73,6 +82,14 @@ export default class QuickExpandSelectionPlugin extends Plugin {
     new Notice(getLocaleStrings().notices.expansionHistoryReset);
   }
 
+  private getSelectionOptions(): SelectionOptions {
+    return {
+      structuredShrink: this.settings.structuredShrink,
+      headingTrailingBlankLines: this.settings.headingTrailingBlankLines,
+      customPairs: this.settings.customPairs
+    };
+  }
+
   private createAdapter(editor: Editor): EditorSelectionAdapter {
     return createEditorAdapter(editor);
   }
@@ -82,14 +99,20 @@ export default class QuickExpandSelectionPlugin extends Plugin {
     const updated = expandWithHistory(
       this.historyByEditor.get(editor),
       adapter,
-      this.settings.rules
+      this.settings.rules,
+      this.getSelectionOptions()
     );
     this.historyByEditor.set(editor, updated);
   }
 
   private shrink(editor: Editor): void {
     const adapter = this.createAdapter(editor);
-    const updated = shrinkWithHistory(this.historyByEditor.get(editor), adapter);
+    const updated = shrinkWithHistory(
+      this.historyByEditor.get(editor),
+      adapter,
+      this.settings.rules,
+      this.getSelectionOptions()
+    );
     this.historyByEditor.set(editor, updated);
   }
 }

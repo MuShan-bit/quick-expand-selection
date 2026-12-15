@@ -1,4 +1,4 @@
-import type { SelectionRules } from "./selection";
+import type { HeadingTrailingBlankLinesStrategy, SelectionRules } from "./selection";
 
 export interface LocaleStrings {
   commands: {
@@ -8,9 +8,18 @@ export interface LocaleStrings {
   rules: Record<keyof SelectionRules, { name: string; description: string }>;
   settings: {
     heading: string;
+    advancedHeading: string;
     descriptionName: string;
     description: string;
     aliases: string[];
+    structuredShrink: string;
+    structuredShrinkDescription: string;
+    headingTrailingBlankLines: string;
+    headingTrailingBlankLinesDescription: string;
+    headingTrailingBlankLinesOptions: Record<HeadingTrailingBlankLinesStrategy, string>;
+    customPairs: string;
+    customPairsDescription: string;
+    customPairsPlaceholder: string;
     resetHistory: string;
     resetHistoryDescription: string;
     resetButton: string;
@@ -41,9 +50,22 @@ const en: LocaleStrings = {
   },
   settings: {
     heading: "Expansion rules",
+    advancedHeading: "Advanced behavior",
     descriptionName: "About",
     description: "Expand and shrink selection commands appear in Obsidian's Hotkeys settings. The rules below affect their expansion order.",
     aliases: ["Expansion rules", "Selection range"],
+    structuredShrink: "Structured shrink without history",
+    structuredShrinkDescription: "When shrinking a manual selection with no expansion history, peel inward by one structural layer before collapsing to the cursor.",
+    headingTrailingBlankLines: "Heading section trailing blank lines",
+    headingTrailingBlankLinesDescription: "Choose whether expanding a heading section includes blank lines before the next heading.",
+    headingTrailingBlankLinesOptions: {
+      include: "Include trailing blank lines (default)",
+      exclude: "Exclude trailing blank lines",
+      "two-stage": "Two-stage (exclude first, then include)"
+    },
+    customPairs: "Custom paired delimiters",
+    customPairsDescription: "Additional delimiter pairs separated by commas or newlines (e.g. <...>, {{...}}, ::...::, <%...%>).",
+    customPairsPlaceholder: "<...>, {{...}}, ::...::",
     resetHistory: "Reset expansion history",
     resetHistoryDescription: "Clear the expansion history for the current editor.",
     resetButton: "Reset"
@@ -74,9 +96,22 @@ const zhCn: LocaleStrings = {
   },
   settings: {
     heading: "扩选规则",
+    advancedHeading: "高级行为",
     descriptionName: "说明",
     description: "扩选和缩选命令会出现在 Obsidian 的快捷键设置中。下面的规则会影响扩选顺序。",
     aliases: ["扩选规则", "选择范围"],
+    structuredShrink: "无历史时结构化缩选",
+    structuredShrinkDescription: "对手动选中的文本直接执行缩选且无扩选历史时，先向内剥离一层结构，再在无更小结构时折叠回光标。",
+    headingTrailingBlankLines: "标题章节尾部空行策略",
+    headingTrailingBlankLinesDescription: "控制扩选标题章节时是否包含下一个标题之前的尾部空行。",
+    headingTrailingBlankLinesOptions: {
+      include: "包含尾部空行（默认）",
+      exclude: "不包含尾部空行",
+      "two-stage": "两段式（先不含尾部空行，再包含）"
+    },
+    customPairs: "自定义成对定界符",
+    customPairsDescription: "使用逗号或换行分隔额外的成对符号（例如 <...>、{{...}}、::...::、<%...%>）。",
+    customPairsPlaceholder: "<...>, {{...}}, ::...::",
     resetHistory: "重置扩选历史",
     resetHistoryDescription: "清除当前编辑器中的扩选层级记录。",
     resetButton: "重置"
@@ -107,9 +142,22 @@ const zhTw: LocaleStrings = {
   },
   settings: {
     heading: "擴大選取規則",
+    advancedHeading: "進階行為",
     descriptionName: "說明",
     description: "擴大選取與縮小選取命令會出現在 Obsidian 的快速鍵設定中。下方規則會影響擴大選取順序。",
     aliases: ["擴大選取規則", "選取範圍"],
+    structuredShrink: "無紀錄時結構化縮小選取",
+    structuredShrinkDescription: "對手動選取的文字直接縮小選取且無擴大紀錄時，先向內剝離一層結構，無更小結構時再摺疊回游標。",
+    headingTrailingBlankLines: "標題章節尾端空行策略",
+    headingTrailingBlankLinesDescription: "控制擴大選取標題章節時是否包含下一個標題之前的尾端空行。",
+    headingTrailingBlankLinesOptions: {
+      include: "包含尾端空行（預設）",
+      exclude: "不包含尾端空行",
+      "two-stage": "兩段式（先不含尾端空行，再包含）"
+    },
+    customPairs: "自訂成對定界符號",
+    customPairsDescription: "使用逗號或換行分隔額外的成對符號（例如 <...>、{{...}}、::...::、<%...%>）。",
+    customPairsPlaceholder: "<...>, {{...}}, ::...::",
     resetHistory: "重設擴大選取紀錄",
     resetHistoryDescription: "清除目前編輯器中的擴大選取層級紀錄。",
     resetButton: "重設"
