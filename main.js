@@ -962,7 +962,11 @@ function expandRunByGrapheme(text, range, predicate, lineGraphemes) {
 function expandEdgesByGrapheme(text, candidate, predicate, lineGraphemes) {
     let from = candidate.from;
     let to = candidate.to;
-    const leftGraphemes = getLineGraphemes(text, candidate.from, lineGraphemes);
+    const startsWithLineBreak = from < to && (text[from] === "\n" || (text[from] === "\r" && text[from + 1] === "\n"));
+    const endsWithLineBreak = to > from && text[to - 1] === "\n";
+    const leftGraphemes = startsWithLineBreak
+        ? []
+        : getLineGraphemes(text, candidate.from, lineGraphemes);
     if (from > 0 && leftGraphemes.length > 0) {
         let leftIndex = findGraphemeIndex(leftGraphemes, from);
         if (leftIndex !== -1) {
@@ -977,7 +981,7 @@ function expandEdgesByGrapheme(text, candidate, predicate, lineGraphemes) {
             }
         }
     }
-    if (to < text.length) {
+    if (to < text.length && !endsWithLineBreak) {
         const canReuseLeft = leftGraphemes.length > 0 &&
             to >= leftGraphemes[0].from &&
             to < leftGraphemes[leftGraphemes.length - 1].to;
@@ -1036,10 +1040,17 @@ function expandParagraph(context, range) {
     let allBlank = true;
     let hasBoundary = false;
     for (let lineIndex = startLine; lineIndex <= endLine; lineIndex += 1) {
-        if (!isStandaloneBlankLine(context, lineIndex))
+        const insideFenceOrFm = isLineInsideFence(context.fences, lineIndex) ||
+            isLineInsideFrontmatter(context.frontmatter, lineIndex);
+        const blank = isBlankLine(lines[lineIndex].text);
+        const standaloneBlank = blank && !insideFenceOrFm;
+        if (!standaloneBlank)
             allBlank = false;
-        if (isParagraphBoundaryLine(context, lineIndex))
+        if (blank || insideFenceOrFm || headingLevelAt(context, lineIndex) !== null) {
             hasBoundary = true;
+        }
+        if (!allBlank && hasBoundary)
+            return null;
     }
     if (allBlank) {
         let first = startLine;
@@ -1108,6 +1119,29 @@ function getListExpansionRanges(context, structure, range, rules) {
         blockIndex = block.parentItemIndex !== null ? structure.items[block.parentItemIndex].blockIndex : null;
     }
     return ranges;
+}
+function getContainingListRangesForNonItemLine(context, structure, range) {
+    const { lines } = context;
+    const ranges = [];
+    for (const item of structure.items) {
+        const itemRange = {
+            from: lines[item.startLine].start + item.markerStart,
+            to: lines[item.lastOwnLine].end
+        };
+        if (rangeContains(itemRange, range)) {
+            ranges.push(itemRange);
+        }
+    }
+    for (const block of structure.blocks) {
+        const blockRange = {
+            from: lines[block.startLine].start,
+            to: lines[block.endLine].end
+        };
+        if (rangeContains(blockRange, range)) {
+            ranges.push(blockRange);
+        }
+    }
+    return sortRangesInnermostFirst(ranges);
 }
 function getCodeLineRange(text, range) {
     const start = lineStart(text, range.from);
@@ -1853,6 +1887,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         if (rules.line) {
             candidates.push(getCodeLineRange(text, current));
             candidates.push(paragraphRange);
+        }
+        if (listStructure) {
+            candidates.push(...getContainingListRangesForNonItemLine(context, listStructure, current));
         }
     }
     if (headingRanges.length > 0) {

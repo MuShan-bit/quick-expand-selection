@@ -1644,6 +1644,91 @@ test("keeps single-line boundary pair scanning scoped to the current line when e
   assert.equal(selected(fenceDoc, fenceNext), " = (foo");
 });
 
+test("does not leak across line breaks into adjacent punctuation or whitespace from blank lines", () => {
+  // 1. Consecutive blank lines before a list item
+  const beforeList = "# Title\n\n第一段。\n\n\n- item 1\n\n# Next";
+  const secondBlankOffset = beforeList.indexOf("第一段。\n\n\n") + "第一段。\n\n".length;
+  assert.deepEqual(expandSteps(beforeList, { anchor: secondBlankOffset, head: secondBlankOffset }), [
+    "\n",
+    "\n\n",
+    "# Title\n\n第一段。\n\n\n- item 1\n",
+    beforeList
+  ]);
+
+  // 2. Blank line before next heading must not leak into `# Next`
+  const beforeHeading = "# Title\n\n第一段。\n\n# Next";
+  const beforeHeadingBlank = beforeHeading.indexOf("第一段。\n\n") + "第一段。\n".length;
+  assert.deepEqual(expandSteps(beforeHeading, { anchor: beforeHeadingBlank, head: beforeHeadingBlank }), [
+    "\n",
+    beforeHeading
+  ]);
+
+  // 3. Blank line before Markdown-formatted paragraph (`**bold**`, `(paren)`, etc.)
+  const beforeBold = "# Title\n\n第一段。\n\n**第二段**\n\n# Next";
+  const beforeBoldBlank = beforeBold.indexOf("第一段。\n\n") + "第一段。\n".length;
+  assert.deepEqual(expandSteps(beforeBold, { anchor: beforeBoldBlank, head: beforeBoldBlank }), [
+    "\n",
+    "# Title\n\n第一段。\n\n**第二段**\n",
+    beforeBold
+  ]);
+
+  // 4. Blank line inside frontmatter before closing `---`
+  const fmBeforeClose = "---\ntitle: Note\n\n---\n\nbody";
+  const fmBlank = fmBeforeClose.indexOf("title: Note\n\n") + "title: Note\n".length;
+  assert.deepEqual(expandSteps(fmBeforeClose, { anchor: fmBlank, head: fmBlank }), [
+    "\n",
+    "---\ntitle: Note\n\n---",
+    fmBeforeClose
+  ]);
+
+  // 5. CRLF and whitespace-only blank lines before `- item 1`
+  const crlfBeforeList = "# Title\r\n\r\n第一段。\r\n\r\n- item 1\r\n\r\n# Next";
+  const crlfBlank = crlfBeforeList.indexOf("第一段。\r\n\r\n") + "第一段。\r\n".length;
+  assert.deepEqual(expandSteps(crlfBeforeList, { anchor: crlfBlank, head: crlfBlank }), [
+    "\r\n",
+    "# Title\r\n\r\n第一段。\r\n\r\n- item 1\r\n\r",
+    crlfBeforeList
+  ]);
+
+  const wsBeforeList = "# Title\n\n第一段。\n  \n- item 1\n\n# Next";
+  const wsBlank = wsBeforeList.indexOf("  ");
+  assert.deepEqual(expandSteps(wsBeforeList, { anchor: wsBlank, head: wsBlank }), [
+    " ",
+    "  ",
+    "  \n",
+    "# Title\n\n第一段。\n  \n- item 1\n",
+    wsBeforeList
+  ]);
+
+  // 6. Manual newline-bounded selections must not leak across `\n`
+  const fmManual = "---\nfoo\n---\n\nbar";
+  assert.equal(selected(fmManual, expandSelection(fmManual, at(fmManual, "foo\n"), allRules)), "---\nfoo\n---");
+
+  const leftLeak = "第一段。\n第二段";
+  assert.equal(selected(leftLeak, expandSelection(leftLeak, at(leftLeak, "\n第二段"), allRules)), leftLeak);
+});
+
+test("expands blank lines inside loose lists and multi-paragraph list items into enclosing list structures", () => {
+  const looseTasks = "# Title\n\n- [ ] item one\n\n- [x] item two\n\n# Next";
+  const looseBlank = looseTasks.indexOf("item one\n\n") + "item one\n".length;
+  assert.deepEqual(expandSteps(looseTasks, { anchor: looseBlank, head: looseBlank }), [
+    "\n",
+    "- [ ] item one\n\n- [x] item two",
+    "# Title\n\n- [ ] item one\n\n- [x] item two\n",
+    looseTasks
+  ]);
+
+  const multiParaItem = "# Title\n\n- [ ] first paragraph\n\n  second paragraph\n\n- [x] next task\n\n# Next";
+  const itemBlank = multiParaItem.indexOf("first paragraph\n\n") + "first paragraph\n".length;
+  assert.deepEqual(expandSteps(multiParaItem, { anchor: itemBlank, head: itemBlank }), [
+    "\n",
+    "- [ ] first paragraph\n\n  second paragraph",
+    "- [ ] first paragraph\n\n  second paragraph\n\n- [x] next task",
+    "# Title\n\n- [ ] first paragraph\n\n  second paragraph\n\n- [x] next task\n",
+    multiParaItem
+  ]);
+});
+
 function expandSteps(text: string, initial: SelectionState, maxSteps = 12): string[] {
   let current = initial;
   const steps: string[] = [];
