@@ -187,14 +187,124 @@ function offsetToPositionFromLines(lines, textLength, offset) {
 
 const FENCE_OPEN_MARKER = /^\s{0,3}(`{3,}|~{3,})(.*)$/u;
 const FENCE_CLOSE_MARKER = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
+const PANDOC_NON_LANGUAGE_CLASSES = new Set([
+    "sourcecode",
+    "numberlines",
+    "number-lines",
+    "line-numbers",
+    "linenumbers",
+    "lineanchors",
+    "line-anchors",
+    "fold",
+    "collapsed"
+]);
+function normalizeFenceLanguageToken(raw) {
+    return raw
+        .trim()
+        .replace(/^\.+/u, "")
+        .toLowerCase()
+        .replace(/^(?:language-|lang-)/u, "");
+}
+function scanPandocAttributeTokens(trimmed) {
+    // Scan inside `{ ... }`, honoring single/double quoted strings with backslash escapes
+    // so `}` or spaces inside quoted attribute values never break tokenization.
+    const rawTokens = [];
+    let cursor = 1;
+    while (cursor < trimmed.length) {
+        while (cursor < trimmed.length && /[\s,]/u.test(trimmed[cursor]))
+            cursor += 1;
+        if (cursor >= trimmed.length || trimmed[cursor] === "}")
+            break;
+        const start = cursor;
+        let inQuote = null;
+        while (cursor < trimmed.length) {
+            const ch = trimmed[cursor];
+            if (inQuote !== null) {
+                if (ch === "\\" && cursor + 1 < trimmed.length) {
+                    cursor += 2;
+                    continue;
+                }
+                if (ch === inQuote)
+                    inQuote = null;
+                cursor += 1;
+                continue;
+            }
+            if (ch === "\"" || ch === "'") {
+                inQuote = ch;
+                cursor += 1;
+                continue;
+            }
+            if (/[\s,}]/u.test(ch))
+                break;
+            cursor += 1;
+        }
+        rawTokens.push(trimmed.slice(start, cursor));
+    }
+    // Filter out `key=value`, `key = value`, `=raw`, and `#id` tokens
+    const filtered = [];
+    for (let i = 0; i < rawTokens.length; i += 1) {
+        const token = rawTokens[i];
+        if (token.startsWith("#") || token.startsWith("="))
+            continue;
+        if (token.includes("=")) {
+            // Handle `key= value` where value was split into next token
+            if (token.endsWith("=") && i + 1 < rawTokens.length)
+                i += 1;
+            continue;
+        }
+        // Handle `key = value` or `key =value`
+        if (i + 1 < rawTokens.length && rawTokens[i + 1].startsWith("=")) {
+            if (rawTokens[i + 1] === "=" && i + 2 < rawTokens.length) {
+                i += 2;
+            }
+            else {
+                i += 1;
+            }
+            continue;
+        }
+        filtered.push(token);
+    }
+    return filtered;
+}
 function parseFenceLanguage(infoString) {
     const trimmed = infoString.trim();
     if (!trimmed)
         return "";
+    if (trimmed.startsWith("{")) {
+        const tokens = scanPandocAttributeTokens(trimmed);
+        if (tokens.length === 0)
+            return "";
+        const classCandidates = [];
+        const bareCandidates = [];
+        for (const token of tokens) {
+            if (token.startsWith(".")) {
+                const normalized = normalizeFenceLanguageToken(token);
+                if (normalized && !PANDOC_NON_LANGUAGE_CLASSES.has(normalized)) {
+                    classCandidates.push(normalized);
+                }
+            }
+            else {
+                const normalized = normalizeFenceLanguageToken(token);
+                if (normalized && !PANDOC_NON_LANGUAGE_CLASSES.has(normalized)) {
+                    bareCandidates.push(normalized);
+                }
+            }
+        }
+        // Prefer a recognized language class, then first non-display class, then recognized/first bare token
+        const knownClass = classCandidates.find((lang) => isKnownCodeLanguage(lang));
+        if (knownClass)
+            return knownClass;
+        if (classCandidates.length > 0)
+            return classCandidates[0];
+        const knownBare = bareCandidates.find((lang) => isKnownCodeLanguage(lang));
+        if (knownBare)
+            return knownBare;
+        return bareCandidates[0] ?? "";
+    }
     const match = trimmed.match(/^[^\s,{:]+/u);
     if (!match)
         return "";
-    return match[0].toLowerCase().replace(/^(?:language-|lang-)/u, "");
+    return normalizeFenceLanguageToken(match[0]);
 }
 function parseFenceContexts(lines, textLength) {
     const contexts = [];
@@ -372,6 +482,7 @@ const SLASH_LINE_COMMENT_LANGUAGES = new Set([
 ]);
 const BLOCK_COMMENT_EXTRA_LANGUAGES = new Set([
     "css",
+    "nix",
     "sql",
     "mysql",
     "postgresql",
@@ -385,6 +496,24 @@ const BLOCK_COMMENT_EXTRA_LANGUAGES = new Set([
     "snowflake",
     "duckdb"
 ]);
+const NESTED_BLOCK_COMMENT_LANGUAGES = new Set([
+    "rs",
+    "rust",
+    "swift",
+    "kt",
+    "kotlin",
+    "kts"
+]);
+const HASKELL_BLOCK_COMMENT_LANGUAGES = new Set([
+    "hs",
+    "haskell",
+    "elm",
+    "purs",
+    "purescript",
+    "agda",
+    "idris"
+]);
+const LUA_BLOCK_COMMENT_LANGUAGES = new Set(["lua", "luau"]);
 const HASH_COMMENT_LANGUAGES = new Set([
     "py",
     "python",
@@ -438,6 +567,8 @@ const HASH_COMMENT_LANGUAGES = new Set([
     "tf",
     "terraform",
     "nix",
+    "mysql",
+    "mariadb",
     "php",
     "jl",
     "julia",
@@ -468,6 +599,8 @@ const DASH_COMMENT_LANGUAGES = new Set([
     "elm",
     "purs",
     "purescript",
+    "agda",
+    "idris",
     "ada",
     "vhdl",
     "applescript"
@@ -511,6 +644,14 @@ const WHITESPACE_HASH_COMMENT_LANGUAGES = new Set([
     "apache"
 ]);
 const RAW_BACKTICK_LANGUAGES = new Set(["go", "golang"]);
+function isKnownCodeLanguage(normalized) {
+    return (SLASH_LINE_COMMENT_LANGUAGES.has(normalized) ||
+        BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized) ||
+        HASH_COMMENT_LANGUAGES.has(normalized) ||
+        DASH_COMMENT_LANGUAGES.has(normalized) ||
+        HASKELL_BLOCK_COMMENT_LANGUAGES.has(normalized) ||
+        LUA_BLOCK_COMMENT_LANGUAGES.has(normalized));
+}
 function getHashCommentMode(normalized, isEmpty) {
     if (isEmpty)
         return "leading";
@@ -533,6 +674,9 @@ function getCodeLanguageSyntax(language) {
         leadingSlashLineComment: isEmpty,
         cssPreprocessorSlashComment: CSS_PREPROCESSOR_LANGUAGES.has(normalized),
         blockComment: isEmpty || slashLineComment || BLOCK_COMMENT_EXTRA_LANGUAGES.has(normalized),
+        nestedBlockComment: NESTED_BLOCK_COMMENT_LANGUAGES.has(normalized),
+        haskellBlockComment: HASKELL_BLOCK_COMMENT_LANGUAGES.has(normalized),
+        luaBlockComment: LUA_BLOCK_COMMENT_LANGUAGES.has(normalized),
         hashCommentMode: getHashCommentMode(normalized, isEmpty),
         dashLineComment: DASH_COMMENT_LANGUAGES.has(normalized),
         multilineBacktick: MULTILINE_BACKTICK_LANGUAGES.has(normalized),
@@ -549,6 +693,17 @@ function isAtLineStart(text, index, scopeFrom) {
     }
     return true;
 }
+function isCssUrlOpenParen(text, parenIndex, scopeFrom) {
+    if (parenIndex - 3 < scopeFrom)
+        return false;
+    const word = text.slice(parenIndex - 3, parenIndex).toLowerCase();
+    if (word !== "url")
+        return false;
+    if (parenIndex - 4 >= scopeFrom && /[a-zA-Z0-9_-]/u.test(text[parenIndex - 4])) {
+        return false;
+    }
+    return true;
+}
 function isSlashLineComment(text, index, scopeFrom, syntax) {
     if (!syntax.slashLineComment) {
         return syntax.leadingSlashLineComment && isAtLineStart(text, index, scopeFrom);
@@ -557,7 +712,23 @@ function isSlashLineComment(text, index, scopeFrom, syntax) {
         return true;
     const previous = text[index - 1];
     if (syntax.cssPreprocessorSlashComment) {
-        return isWhitespace(previous) || previous === ";" || previous === "{" || previous === "}";
+        if (previous === ";" || previous === "{" || previous === "}")
+            return true;
+        if (!isWhitespace(previous))
+            return false;
+        // In SCSS/Less/Sass/Stylus, `url( //cdn/a.png )` has inline whitespace between `url(` and `//`
+        // and is a protocol-relative URL, not a line comment; `calc( // ...` and `$m: ( // ...` remain comments.
+        if (isInlineWhitespace(previous)) {
+            for (let cursor = index - 1; cursor >= scopeFrom; cursor -= 1) {
+                const ch = text[cursor];
+                if (ch === "\n")
+                    return true;
+                if (!isInlineWhitespace(ch)) {
+                    return !(ch === "(" && isCssUrlOpenParen(text, cursor, scopeFrom));
+                }
+            }
+        }
+        return true;
     }
     return previous !== ":" && previous !== "[";
 }
@@ -612,6 +783,72 @@ function findClosingBacktick(text, from, limit, allowEscape) {
     }
     return -1;
 }
+function findNestedBlockCommentEnd(text, openIndex, scopeTo, openFirst, openSecond, closeFirst, closeSecond) {
+    const openStack = [openIndex];
+    const fallbackCloseMap = new Map();
+    for (let cursor = openIndex + 2; cursor + 1 < scopeTo; cursor += 1) {
+        const ch = text[cursor];
+        const next = text[cursor + 1];
+        if (ch === openFirst && next === openSecond) {
+            openStack.push(cursor);
+            cursor += 1;
+        }
+        else if (ch === closeFirst && next === closeSecond) {
+            const matchedOpen = openStack.pop();
+            const closeEnd = cursor + 2;
+            if (openStack.length === 0) {
+                return { closedEnd: closeEnd };
+            }
+            fallbackCloseMap.set(matchedOpen, closeEnd);
+            cursor += 1;
+        }
+    }
+    return { closedEnd: -1, fallbackCloseMap };
+}
+function buildLuaCloseIndex(text, startFrom, scopeTo) {
+    // Single O(N) scope-bounded scan collecting all `]=*]` closing positions per `=` level.
+    // Advances cursor to the closing `]` so overlapping `]==]==]` both get indexed.
+    const byLevel = new Map();
+    for (let cursor = startFrom; cursor + 1 < scopeTo; cursor += 1) {
+        if (text[cursor] !== "]")
+            continue;
+        let eqCount = 0;
+        while (cursor + 1 + eqCount < scopeTo && text[cursor + 1 + eqCount] === "=") {
+            eqCount += 1;
+        }
+        const closeEndIndex = cursor + 1 + eqCount;
+        if (closeEndIndex < scopeTo && text[closeEndIndex] === "]") {
+            let list = byLevel.get(eqCount);
+            if (!list) {
+                list = [];
+                byLevel.set(eqCount, list);
+            }
+            list.push(cursor);
+            // Advance to the closing `]` (minus 1 because loop increments cursor), so a shared `]` can start the next close token
+            cursor = closeEndIndex - 1;
+        }
+    }
+    return byLevel;
+}
+function findNextLuaCloseFromIndex(closeIndex, eqCount, minPos) {
+    const positions = closeIndex.get(eqCount);
+    if (!positions || positions.length === 0)
+        return -1;
+    let low = 0;
+    let high = positions.length - 1;
+    let result = -1;
+    while (low <= high) {
+        const mid = (low + high) >>> 1;
+        if (positions[mid] >= minPos) {
+            result = positions[mid];
+            high = mid - 1;
+        }
+        else {
+            low = mid + 1;
+        }
+    }
+    return result;
+}
 function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, language = "") {
     const ranges = [];
     const bracketStack = [];
@@ -620,6 +857,10 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
     let activeQuote = null;
     let quoteStart = -1;
     let hasBlockCommentClose = true;
+    let nestedBlockCloseFallback = null;
+    let hasHaskellCommentClose = true;
+    let haskellCloseFallback = null;
+    let luaCloseIndex = null;
     let hasMultilineBacktickClose = true;
     for (let index = scope.from; index < scope.to; index += 1) {
         const character = text[index];
@@ -646,22 +887,99 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             continue;
         }
         if (syntax.blockComment &&
-            hasBlockCommentClose &&
             character === "/" &&
             index + 1 < scope.to &&
             text[index + 1] === "*") {
-            const closeComment = text.indexOf("*/", index + 2);
-            if (closeComment !== -1 && closeComment + 2 <= scope.to) {
-                index = closeComment + 1;
+            if (syntax.nestedBlockComment) {
+                if (nestedBlockCloseFallback !== null) {
+                    const cachedEnd = nestedBlockCloseFallback.get(index);
+                    if (cachedEnd !== undefined) {
+                        index = cachedEnd - 1;
+                        continue;
+                    }
+                }
+                else if (hasBlockCommentClose) {
+                    const result = findNestedBlockCommentEnd(text, index, scope.to, "/", "*", "*", "/");
+                    if (result.closedEnd !== -1) {
+                        index = result.closedEnd - 1;
+                        continue;
+                    }
+                    hasBlockCommentClose = false;
+                    nestedBlockCloseFallback = result.fallbackCloseMap ?? new Map();
+                }
+            }
+            else if (hasBlockCommentClose) {
+                const closeComment = text.indexOf("*/", index + 2);
+                if (closeComment !== -1 && closeComment + 2 <= scope.to) {
+                    index = closeComment + 1;
+                    continue;
+                }
+                hasBlockCommentClose = false;
+            }
+        }
+        if (syntax.haskellBlockComment &&
+            character === "{" &&
+            index + 1 < scope.to &&
+            text[index + 1] === "-") {
+            if (haskellCloseFallback !== null) {
+                const cachedEnd = haskellCloseFallback.get(index);
+                if (cachedEnd !== undefined) {
+                    index = cachedEnd - 1;
+                    continue;
+                }
+                // Unclosed `{-`: consume opener so `{` is not pushed onto bracketStack
+                index += 1;
                 continue;
             }
-            hasBlockCommentClose = false;
+            else if (hasHaskellCommentClose) {
+                const result = findNestedBlockCommentEnd(text, index, scope.to, "{", "-", "-", "}");
+                if (result.closedEnd !== -1) {
+                    index = result.closedEnd - 1;
+                    continue;
+                }
+                hasHaskellCommentClose = false;
+                haskellCloseFallback = result.fallbackCloseMap ?? new Map();
+                // Unclosed `{-`: consume opener so `{` is not pushed onto bracketStack
+                index += 1;
+                continue;
+            }
         }
         if (character === "#" && isHashLineComment(text, index, scope.from, scope.to, syntax)) {
             index = skipToLineEnd(text, index + 1, scope.to);
             continue;
         }
         if (syntax.dashLineComment && character === "-" && index + 1 < scope.to && text[index + 1] === "-") {
+            if (syntax.luaBlockComment && index + 2 < scope.to && text[index + 2] === "[") {
+                let eqCount = 0;
+                while (index + 3 + eqCount < scope.to && text[index + 3 + eqCount] === "=") {
+                    eqCount += 1;
+                }
+                if (index + 3 + eqCount < scope.to && text[index + 3 + eqCount] === "[") {
+                    const searchStart = index + 4 + eqCount;
+                    const closeLen = eqCount + 2;
+                    let closePos;
+                    if (luaCloseIndex !== null) {
+                        closePos = findNextLuaCloseFromIndex(luaCloseIndex, eqCount, searchStart);
+                    }
+                    else {
+                        const closeDelim = `]${"=".repeat(eqCount)}]`;
+                        const found = text.indexOf(closeDelim, searchStart);
+                        if (found !== -1 && found + closeLen <= scope.to) {
+                            closePos = found;
+                        }
+                        else {
+                            // Build a single scope-bounded index on first unclosed Lua block comment so
+                            // repeated unclosed openers across distinct `=` levels stay O(N log N).
+                            luaCloseIndex = buildLuaCloseIndex(text, searchStart, scope.to);
+                            closePos = -1;
+                        }
+                    }
+                    if (closePos !== -1 && closePos + closeLen <= scope.to) {
+                        index = closePos + closeLen - 1;
+                        continue;
+                    }
+                }
+            }
             index = skipToLineEnd(text, index + 2, scope.to);
             continue;
         }

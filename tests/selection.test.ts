@@ -674,9 +674,185 @@ test("applies language-aware hash comment rules for Bash, PHP, and YAML", () => 
   assert.equal(selected(yamlValidComment, yamlListOuter), "[\n  one, # ]\n  two\n]");
 });
 
-test("handles repeated unclosed block comments without breaking subsequent pairs", () => {
-  const manyUnclosed = "```ts\n" + "/* ".repeat(3000) + "\nconst value = fn(arg);\n```";
-  assert.equal(selected(manyUnclosed, expandSelection(manyUnclosed, at(manyUnclosed, "arg"), allRules)), "(arg)");
+test("handles repeated unclosed block comments in linear time without O(N^2) degradation or breaking subsequent pairs", () => {
+  // Guards against O(N^2) rescanning when many unclosed block-comment openers precede valid pairs.
+  const startMs = performance.now();
+  const manyUnclosedTs = "```ts\n" + "/* ".repeat(5000) + "\nconst value = fn(arg);\n```";
+  assert.equal(selected(manyUnclosedTs, expandSelection(manyUnclosedTs, at(manyUnclosedTs, "arg"), allRules)), "(arg)");
+
+  const manyUnclosedRust = "```rust\n" + "/* ".repeat(5000) + "/* inner ( */ fn run(arg) {}\n```";
+  assert.equal(
+    selected(manyUnclosedRust, expandSelection(manyUnclosedRust, at(manyUnclosedRust, "arg"), allRules)),
+    "(arg)"
+  );
+
+  const manyUnclosedHaskell = "```haskell\n" + "{- ".repeat(5000) + "{- inner ( -} f (arg)\n```";
+  assert.equal(
+    selected(manyUnclosedHaskell, expandSelection(manyUnclosedHaskell, at(manyUnclosedHaskell, "arg"), allRules)),
+    "(arg)"
+  );
+
+  // Unclosed Haskell `{-` must NOT push `{` onto bracketStack (prevents O(N^2) unmatched-closer scans)
+  const manyUnclosedHaskellUnmatched =
+    "```haskell\n" + "{- ".repeat(5000) + ") ".repeat(5000) + "f (arg)\n```";
+  assert.equal(
+    selected(
+      manyUnclosedHaskellUnmatched,
+      expandSelection(manyUnclosedHaskellUnmatched, at(manyUnclosedHaskellUnmatched, "arg"), allRules)
+    ),
+    "(arg)"
+  );
+
+  // Multi-line Lua unclosed `--[[` (one per line so skipToLineEnd does not bypass repeated checks)
+  const manyUnclosedLua = "```lua\n" + "--[[\n".repeat(3000) + "local x = fn(arg)\n```";
+  assert.equal(selected(manyUnclosedLua, expandSelection(manyUnclosedLua, at(manyUnclosedLua, "arg"), allRules)), "(arg)");
+
+  // Distinct Lua `=` levels (`--[=[`, `--[==[`, ...) also stay sub-quadratic
+  const distinctLuaLevels =
+    "```lua\n" +
+    Array.from({ length: 400 }, (_, i) => `--[${"=".repeat(i + 1)}[`).join("\n") +
+    "\nlocal x = fn(arg)\n```";
+  assert.equal(
+    selected(distinctLuaLevels, expandSelection(distinctLuaLevels, at(distinctLuaLevels, "arg"), allRules)),
+    "(arg)"
+  );
+
+  // All repeated unclosed-comment scans combined should stay well under 250ms (O(N), not O(N^2))
+  assert.ok(performance.now() - startMs < 250);
+});
+
+test("handles CSS preprocessor url( //...) spacing, Pandoc fence attributes, and MySQL/Haskell/Lua/Nix/Rust/Swift comments", () => {
+  // 1. CSS preprocessors: `url( //...)` / `URL( //...)` with spaces or tabs after `(` is not a `//` line comment,
+  // while `calc( // ...`, `fn( // ...`, and SCSS map `$m: ( // ...` REMAIN line comments
+  for (const lang of ["scss", "less", "sass", "stylus"]) {
+    const scssUrl = `\`\`\`${lang}\n.x { background: url( //cdn/a.png ); color: rgb(arg); }\n\`\`\``;
+    assert.equal(selected(scssUrl, expandSelection(scssUrl, at(scssUrl, "arg"), allRules)), "(arg)");
+
+    const scssUpperUrl = `\`\`\`${lang}\n.x { background: URL(\t //cdn/a.png ); color: rgb(arg); }\n\`\`\``;
+    assert.equal(selected(scssUpperUrl, expandSelection(scssUpperUrl, at(scssUpperUrl, "arg"), allRules)), "(arg)");
+
+    for (const commentSnippet of [
+      `$v: fn(\n  // unmatched )\n  arg\n);`,
+      `$w: calc( // unmatched )\n  arg\n);`,
+      `$m: ( // unmatched )\n  a: arg\n);`
+    ]) {
+      const doc = `\`\`\`${lang}\n${commentSnippet}\n\`\`\``;
+      const argLine = expandSelection(doc, at(doc, "arg"), allRules);
+      const callInner = expandSelection(doc, { anchor: argLine.from, head: argLine.to }, allRules);
+      const callOuter = expandSelection(doc, { anchor: callInner.from, head: callInner.to }, allRules);
+      const expectedOuter = commentSnippet.slice(commentSnippet.indexOf("("), commentSnippet.lastIndexOf(")") + 1);
+      assert.equal(selected(doc, callOuter), expectedOuter);
+    }
+  }
+
+  // 2. Pandoc fence info attributes: `{.python}`, `{.sourceCode .python}`, `{ts}`, `{#id .rust .numberLines}`,
+  // `{r, echo=FALSE}`, quoted attrs with `}` and escaped quotes, `echo = FALSE`, `{=html}`, `{.c++}`, `{.c#}`, `{}`
+  for (const pythonInfo of [
+    "{.python}",
+    "{ .python }",
+    "{.sourceCode .python}",
+    "{.lineAnchors .python}",
+    "{.language-python}",
+    '{title="fn() { return 1; }" .python}',
+    '{title ="fn() { return 1; }" .python}',
+    "python {linenos=true}"
+  ]) {
+    const doc = `\`\`\`${pythonInfo}\nx = 1 # unmatched (\ny = fn(arg)\n\`\`\``;
+    assert.equal(
+      selected(doc, expandSelection(doc, at(doc, "arg"), allRules)),
+      "(arg)",
+      `failed for info string: ${pythonInfo}`
+    );
+  }
+
+  for (const rustInfo of [
+    '{#fig1 .numberLines .rust title="my python example"}',
+    '{.sourceCode .numberLines .rust}',
+    '{title="say \\"hello\\" .python" .rust}'
+  ]) {
+    const doc = `\`\`\`${rustInfo}\n/* outer /* inner ) */ still ) */\nlet x = fn(arg);\n\`\`\``;
+    assert.equal(
+      selected(doc, expandSelection(doc, at(doc, "arg"), allRules)),
+      "(arg)",
+      `failed for info string: ${rustInfo}`
+    );
+  }
+
+  for (const tsInfo of ["{ts}", '{title="say \\"hi\\"" ts}', "{.c++}", "{.c#}"]) {
+    const doc = `\`\`\`${tsInfo}\nconst a = 1; // unmatched (\nconst b = fn(arg);\n\`\`\``;
+    assert.equal(
+      selected(doc, expandSelection(doc, at(doc, "arg"), allRules)),
+      "(arg)",
+      `failed for info string: ${tsInfo}`
+    );
+  }
+
+  for (const rInfo of ["{r, echo=FALSE}", "{echo = FALSE, r}"]) {
+    const doc = `\`\`\`${rInfo}\nx <- 1 # unmatched (\ny <- fn(arg)\n\`\`\``;
+    assert.equal(selected(doc, expandSelection(doc, at(doc, "arg"), allRules)), "(arg)");
+  }
+
+  for (const emptyLikeInfo of ["{.numberLines}", "{.sourceCode}", "{=html}", "{}"]) {
+    const doc = `\`\`\`${emptyLikeInfo}\n// (\nfn(arg)\n\`\`\``;
+    assert.equal(
+      selected(doc, expandSelection(doc, at(doc, "arg"), allRules)),
+      "(arg)",
+      `failed for unlabeled-fallback info: ${emptyLikeInfo}`
+    );
+  }
+
+  // 3. MySQL / MariaDB `#` line comments
+  for (const lang of ["mysql", "mariadb"]) {
+    const doc = `\`\`\`${lang}\nSELECT 1 # unmatched (\nFROM t WHERE id = fn(arg);\n\`\`\``;
+    assert.equal(selected(doc, expandSelection(doc, at(doc, "arg"), allRules)), "(arg)");
+  }
+
+  // 4. Nix `/* ... */` block comments (in addition to `#` line comments)
+  const nixBlock = "```nix\nlet\n  /* unmatched (\n     and 'quote */\n  x = (arg);\nin x\n```";
+  assert.equal(selected(nixBlock, expandSelection(nixBlock, at(nixBlock, "arg"), allRules)), "(arg)");
+
+  // 5. Haskell / Agda / Idris nested `{- ... -}` block comments, `--` line comments, and unclosed `{-` safety
+  const haskellNested = "```haskell\n{- outer {- inner ) -} still unmatched ( -}\nf = (arg)\n```";
+  assert.equal(
+    selected(haskellNested, expandSelection(haskellNested, at(haskellNested, "arg"), allRules)),
+    "(arg)"
+  );
+
+  // Overlapping nested tokens `{-{-}-}` and unclosed `{-}` must not mispair `{` with `}`
+  const haskellOverlap = "```haskell\n{-{-}-} {-}\nf = (arg)\n```";
+  assert.equal(
+    selected(haskellOverlap, expandSelection(haskellOverlap, at(haskellOverlap, "arg"), allRules)),
+    "(arg)"
+  );
+
+  const haskellUnclosedBrace = "```haskell\n{- unclosed\nx = fn(arg)\n}\n```";
+  const hsArg = expandSelection(haskellUnclosedBrace, at(haskellUnclosedBrace, "arg"), allRules);
+  assert.equal(selected(haskellUnclosedBrace, hsArg), "(arg)");
+  const hsLine = expandSelection(haskellUnclosedBrace, { anchor: hsArg.from, head: hsArg.to }, allRules);
+  assert.equal(selected(haskellUnclosedBrace, hsLine), "x = fn(arg)");
+  const hsContent = expandSelection(haskellUnclosedBrace, { anchor: hsLine.from, head: hsLine.to }, allRules);
+  assert.equal(selected(haskellUnclosedBrace, hsContent), "{- unclosed\nx = fn(arg)\n}");
+
+  for (const lang of ["agda", "idris"]) {
+    const dashDoc = `\`\`\`${lang}\nf = (\n  -- unmatched )\n  arg\n)\n\`\`\``;
+    const argLine = expandSelection(dashDoc, at(dashDoc, "arg"), allRules);
+    const inner = expandSelection(dashDoc, { anchor: argLine.from, head: argLine.to }, allRules);
+    const outer = expandSelection(dashDoc, { anchor: inner.from, head: inner.to }, allRules);
+    assert.equal(selected(dashDoc, outer), "(\n  -- unmatched )\n  arg\n)");
+  }
+
+  // 6. Lua `--[[ ... ]]` and `--[=[ ... ]=]` block comments (plus overlapping `]==]==]`)
+  const luaBlock = "```lua\n--[[\n  unmatched (\n  and 'quote\n]]\nlocal x = fn(arg)\n```";
+  assert.equal(selected(luaBlock, expandSelection(luaBlock, at(luaBlock, "arg"), allRules)), "(arg)");
+
+  const luaEqBlock = "```lua\n--[=[\n  contains ]] and unmatched (\n]=]\nlocal x = fn(arg)\n```";
+  assert.equal(selected(luaEqBlock, expandSelection(luaEqBlock, at(luaEqBlock, "arg"), allRules)), "(arg)");
+
+  // 7. Swift, Rust, and Kotlin nested `/* ... */` block comments (plus overlapping `/*/` and `*/*/`)
+  for (const lang of ["swift", "rs", "kt", "kotlin"]) {
+    const doc = `\`\`\`${lang}\n/*/*/ /* outer /* inner ) */ unmatched ( */\nlet x = fn(arg)\n\`\`\``;
+    assert.equal(selected(doc, expandSelection(doc, at(doc, "arg"), allRules)), "(arg)");
+  }
 });
 
 test("expands prose under headings through pair, line, paragraph, then section", () => {
