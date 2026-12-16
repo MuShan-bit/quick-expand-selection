@@ -282,8 +282,32 @@ export function expandSelection(
           ...addCustomPairRanges(text, containingStringInner, current, customPairs)
         );
       }
-      const isOffsetClaimed = (offset: number): boolean =>
-        claimedCustomSpans.some((span) => offset >= span.from && offset < span.to);
+      claimedCustomSpans.sort((a, b) => a.from - b.from || a.to - b.to);
+      const mergedClaimed: TextRange[] = [];
+      for (const span of claimedCustomSpans) {
+        const last = mergedClaimed[mergedClaimed.length - 1];
+        if (last && span.from <= last.to) {
+          last.to = Math.max(last.to, span.to);
+        } else {
+          mergedClaimed.push({ from: span.from, to: span.to });
+        }
+      }
+      const isOffsetClaimed = (offset: number): boolean => {
+        let low = 0;
+        let high = mergedClaimed.length - 1;
+        while (low <= high) {
+          const mid = (low + high) >>> 1;
+          const span = mergedClaimed[mid];
+          if (offset < span.from) {
+            high = mid - 1;
+          } else if (offset >= span.to) {
+            low = mid + 1;
+          } else {
+            return true;
+          }
+        }
+        return false;
+      };
       codePairs = [...scan.ranges, ...customCodeRanges];
       for (const bp of scan.bracketPairs) {
         if (!isOffsetClaimed(bp.openPos) && !isOffsetClaimed(bp.closePos)) {

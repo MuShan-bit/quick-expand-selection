@@ -1127,7 +1127,9 @@ function scanCodePairs(text, range, scope = { from: 0, to: text.length }, langua
                 continue;
             const openIndex = bracketStack[stackIndex].index;
             if (collectDetails) {
-                bracketPairs.push({ openPos: openIndex, closePos: index });
+                if (openIndex <= range.from && index + 1 >= range.to) {
+                    bracketPairs.push({ openPos: openIndex, closePos: index });
+                }
             }
             else {
                 pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
@@ -3891,6 +3893,7 @@ function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = [],
             const closeBeforeOpen = closeLen > openLen && close.startsWith(open);
             const stack = [];
             let spanIndex = 0;
+            let cachedRunEnd = -1;
             const tryMatchOpen = (pos) => {
                 if (pos + openLen > scope.to || !text.startsWith(open, pos))
                     return false;
@@ -3899,8 +3902,12 @@ function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = [],
                 if (openUniform) {
                     // For uniform multi-char openers like `{{` in `{{{foo}}}`, leave extra remainder
                     // chars (e.g. outer `{`) for shorter/built-in pairs so inner `{{foo}}` stays balanced.
-                    const runLen = countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
-                    if (runLen % openLen !== 0)
+                    // Cache the contiguous run end so long opener runs stay strictly O(N).
+                    if (pos >= cachedRunEnd) {
+                        cachedRunEnd =
+                            pos + countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
+                    }
+                    if ((cachedRunEnd - pos) % openLen !== 0)
                         return false;
                 }
                 stack.push(pos);
@@ -3914,13 +3921,16 @@ function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = [],
                     return false;
                 const openPos = stack.pop();
                 pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
-                // Preserve built-in Obsidian embed `![[...]]` detection if user explicitly duplicates `[[...]]`
-                const isObsidianEmbedBracket = open === "[[" &&
-                    close === "]]" &&
-                    openPos > scope.from &&
-                    text[openPos - 1] === "!" &&
-                    !isEscaped(text, openPos - 1);
-                if (!isObsidianEmbedBracket) {
+                // Preserve built-in Markdown link `[text](url)`, wikilink `[[...]]`, and embed `![[...]]`
+                // detection if user explicitly duplicates `(`, `[`, or `[[` in customPairs.
+                const isBuiltInLinkBracket = (open === "(" && close === ")") ||
+                    (open === "[" && close === "]") ||
+                    (open === "[[" &&
+                        close === "]]" &&
+                        openPos > scope.from &&
+                        text[openPos - 1] === "!" &&
+                        !isEscaped(text, openPos - 1));
+                if (!isBuiltInLinkBracket) {
                     newlyClaimed.push({ from: openPos, to: openPos + openLen });
                     newlyClaimed.push({ from: pos, to: pos + closeLen });
                 }
@@ -4997,7 +5007,35 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             if (containingStringInner) {
                 customCodeRanges.push(...addCustomPairRanges(text, containingStringInner, current, customPairs));
             }
-            const isOffsetClaimed = (offset) => claimedCustomSpans.some((span) => offset >= span.from && offset < span.to);
+            claimedCustomSpans.sort((a, b) => a.from - b.from || a.to - b.to);
+            const mergedClaimed = [];
+            for (const span of claimedCustomSpans) {
+                const last = mergedClaimed[mergedClaimed.length - 1];
+                if (last && span.from <= last.to) {
+                    last.to = Math.max(last.to, span.to);
+                }
+                else {
+                    mergedClaimed.push({ from: span.from, to: span.to });
+                }
+            }
+            const isOffsetClaimed = (offset) => {
+                let low = 0;
+                let high = mergedClaimed.length - 1;
+                while (low <= high) {
+                    const mid = (low + high) >>> 1;
+                    const span = mergedClaimed[mid];
+                    if (offset < span.from) {
+                        high = mid - 1;
+                    }
+                    else if (offset >= span.to) {
+                        low = mid + 1;
+                    }
+                    else {
+                        return true;
+                    }
+                }
+                return false;
+            };
             codePairs = [...scan.ranges, ...customCodeRanges];
             for (const bp of scan.bracketPairs) {
                 if (!isOffsetClaimed(bp.openPos) && !isOffsetClaimed(bp.closePos)) {
@@ -5476,10 +5514,12 @@ function shrinkSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     }
     // 2. Direct matched-pair outer peeling in prose (handles underscore emphasis like `__bold__`,
     //    `_italic_`, `___both___`, `__a b__`, and word-char custom pairs that `expandWord` treats as a single word).
+    //    Skip Markdown emphasis peeling inside fenced code blocks, LaTeX math, and YAML frontmatter.
     const seeds = collectSeedOffsets(text, current);
-    if (baseRules.pairs &&
-        current.to - current.from > 2 &&
-        !(baseRules.code && findContainingFenceContext(context, current))) {
+    const insideNonProseBlock = (baseRules.code && findContainingFenceContext(context, current) !== null) ||
+        (context.frontmatter !== null && rangeContains(context.frontmatter.range, current)) ||
+        (baseRules.latex && findContainingLatexRanges(context, current).length > 0);
+    if (baseRules.pairs && current.to - current.from > 2 && !insideNonProseBlock) {
         const probeOffset = snapOffLowSurrogate(text, Math.floor((current.from + current.to) / 2), current.from);
         const probeEnd = Math.min(current.to, probeOffset + Math.max(1, getCodePointAt(text, probeOffset).length));
         const pairRanges = addSurroundingPairRanges(text, { from: probeOffset, to: probeEnd }, true, current, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs);

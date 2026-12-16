@@ -14,6 +14,7 @@ import {
 import { normalizeRange, rangeContains, trimOuterWhitespace } from "./utils";
 import { createDocumentContext } from "./document";
 import { findContainingFenceContext } from "./code";
+import { findContainingLatexRanges } from "./latex";
 import { expandSelection } from "./expand";
 import {
   addSurroundingPairRanges,
@@ -137,12 +138,13 @@ export function shrinkSelection(
 
   // 2. Direct matched-pair outer peeling in prose (handles underscore emphasis like `__bold__`,
   //    `_italic_`, `___both___`, `__a b__`, and word-char custom pairs that `expandWord` treats as a single word).
+  //    Skip Markdown emphasis peeling inside fenced code blocks, LaTeX math, and YAML frontmatter.
   const seeds = collectSeedOffsets(text, current);
-  if (
-    baseRules.pairs &&
-    current.to - current.from > 2 &&
-    !(baseRules.code && findContainingFenceContext(context, current))
-  ) {
+  const insideNonProseBlock =
+    (baseRules.code && findContainingFenceContext(context, current) !== null) ||
+    (context.frontmatter !== null && rangeContains(context.frontmatter.range, current)) ||
+    (baseRules.latex && findContainingLatexRanges(context, current).length > 0);
+  if (baseRules.pairs && current.to - current.from > 2 && !insideNonProseBlock) {
     const probeOffset = snapOffLowSurrogate(
       text,
       Math.floor((current.from + current.to) / 2),

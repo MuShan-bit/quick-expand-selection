@@ -4250,6 +4250,36 @@ test("supports custom paired delimiters in prose, nested expressions, and fenced
   });
   assert.ok(listInlineSteps.includes("{{foo\nbar}}"));
   assert.ok(!listInlineSteps.includes("{foo\nbar}"));
+
+  // Duplicating built-in `(...)` or `[...]` in customPairs must NOT break Markdown links `[text](url)`
+  const linkDoc = "See [text](url) here";
+  for (const dupCustom of ["(...)", "[...]"]) {
+    const dupSteps = expandWithOpts(linkDoc, linkDoc.indexOf("text"), { customPairs: dupCustom });
+    assert.ok(dupSteps.includes("[text](url)"), `expected [text](url) with customPairs=${dupCustom}`);
+  }
+
+  // Performance regression guards: large TSX fence and 20k uniform custom openers stay strictly linear
+  const largeTsx = "```tsx\n" + "const f = (x: Array<number>) => { return <div>{x}</div>; };\n".repeat(1500) + "```";
+  const tsxStart = performance.now();
+  expandSelection(
+    largeTsx,
+    { anchor: largeTsx.indexOf("number"), head: largeTsx.indexOf("number") + 6 },
+    allRules,
+    undefined,
+    { customPairs: "<...>, {{...}}" }
+  );
+  assert.ok(performance.now() - tsxStart < 150, "expected O(N) custom pair scanning on 90KB TSX fence");
+
+  const longBraces = `${"{".repeat(20000)}a${"}".repeat(20000)}`;
+  const bracesStart = performance.now();
+  expandSelection(
+    longBraces,
+    { anchor: 20000, head: 20001 },
+    allRules,
+    undefined,
+    { customPairs: "{{...}}" }
+  );
+  assert.ok(performance.now() - bracesStart < 150, "expected O(N) uniform opener run scanning");
 });
 
 test("shrinkSelection peels structural layers inward without history and returns null at innermost token", () => {
@@ -4309,9 +4339,16 @@ test("shrinkSelection peels structural layers inward without history and returns
     assert.equal(selected(doc, shrunk), expected);
   }
 
-  // Python dunder inside fenced code block is NOT peeled as Markdown bold when subword is off
+  // Python dunder inside fenced code block, YAML frontmatter value, and LaTeX subscripts are NOT peeled as Markdown emphasis
   const pyCode = "```python\ndef __init__(self):\n    pass\n```";
   assert.equal(shrinkSelection(pyCode, at(pyCode, "__init__"), allRules), null);
+
+  const fmDunder = "---\nname: __init__\n---\nBody";
+  assert.equal(shrinkSelection(fmDunder, at(fmDunder, "__init__"), allRules), null);
+
+  const latexSub = "$x_{1} + y_{2}$";
+  const latexShrunk = shrinkSelection(latexSub, at(latexSub, "_{1} + y_"), allRules);
+  assert.notEqual(latexShrunk ? selected(latexSub, latexShrunk) : null, "{1} + y");
 
   // Multiple trailing blank lines peel cleanly to trimmed content instead of one \n at a time
   const headingBlanks = "# Section One\n\nParagraph body.\n\n\n# Section Two\n\nNext.";

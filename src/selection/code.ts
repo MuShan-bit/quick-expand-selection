@@ -957,7 +957,9 @@ export function scanCodePairs(
       if (bracketStack[stackIndex].opening !== opening) continue;
       const openIndex = bracketStack[stackIndex].index;
       if (collectDetails) {
-        bracketPairs.push({ openPos: openIndex, closePos: index });
+        if (openIndex <= range.from && index + 1 >= range.to) {
+          bracketPairs.push({ openPos: openIndex, closePos: index });
+        }
       } else {
         pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
       }

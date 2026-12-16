@@ -1309,6 +1309,7 @@ export function addCustomPairRanges(
       const closeBeforeOpen = closeLen > openLen && close.startsWith(open);
       const stack: number[] = [];
       let spanIndex = 0;
+      let cachedRunEnd = -1;
 
       const tryMatchOpen = (pos: number): boolean => {
         if (pos + openLen > scope.to || !text.startsWith(open, pos)) return false;
@@ -1316,8 +1317,12 @@ export function addCustomPairRanges(
         if (openUniform) {
           // For uniform multi-char openers like `{{` in `{{{foo}}}`, leave extra remainder
           // chars (e.g. outer `{`) for shorter/built-in pairs so inner `{{foo}}` stays balanced.
-          const runLen = countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
-          if (runLen % openLen !== 0) return false;
+          // Cache the contiguous run end so long opener runs stay strictly O(N).
+          if (pos >= cachedRunEnd) {
+            cachedRunEnd =
+              pos + countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
+          }
+          if ((cachedRunEnd - pos) % openLen !== 0) return false;
         }
         stack.push(pos);
         return true;
@@ -1330,14 +1335,17 @@ export function addCustomPairRanges(
         if (overlapsSortedSpans(pos, pos + closeLen, effectiveSkipped, spanIndex)) return false;
         const openPos = stack.pop()!;
         pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
-        // Preserve built-in Obsidian embed `![[...]]` detection if user explicitly duplicates `[[...]]`
-        const isObsidianEmbedBracket =
-          open === "[[" &&
-          close === "]]" &&
-          openPos > scope.from &&
-          text[openPos - 1] === "!" &&
-          !isEscaped(text, openPos - 1);
-        if (!isObsidianEmbedBracket) {
+        // Preserve built-in Markdown link `[text](url)`, wikilink `[[...]]`, and embed `![[...]]`
+        // detection if user explicitly duplicates `(`, `[`, or `[[` in customPairs.
+        const isBuiltInLinkBracket =
+          (open === "(" && close === ")") ||
+          (open === "[" && close === "]") ||
+          (open === "[[" &&
+            close === "]]" &&
+            openPos > scope.from &&
+            text[openPos - 1] === "!" &&
+            !isEscaped(text, openPos - 1));
+        if (!isBuiltInLinkBracket) {
           newlyClaimed.push({ from: openPos, to: openPos + openLen });
           newlyClaimed.push({ from: pos, to: pos + closeLen });
         }
