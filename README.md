@@ -22,8 +22,8 @@ English | [简体中文](README.zh-CN.md)
 - **Optional subword & sentence layers** — Enable **Subwords (CamelCase / snake_case)** for JetBrains CamelHumps-style identifier splitting (`getUserName`, `XMLHttpRequest`, `quick_expand_selection`) and **Sentences** for multilingual sentence expansion (respecting quotes, abbreviations like `e.g.`/`Dr.`, decimals `3.14`, versions `v1.1.0`, and CJK punctuation `。！？；`).
 - **CJK word segmentation** — Uses `Intl.Segmenter` so a collapsed cursor in Chinese or Japanese prose selects an individual word before expanding to the full character run.
 - **Full multi-cursor support** — Expands and shrinks each cursor independently, cleanly handles merging at full-document scope, and restores all cursors when shrinking back.
-- **Reliable shrink history** — Steps cleanly back through every expansion level—including from full-document selections and notes with YAML frontmatter / Live Preview properties—and collapses to a cursor when no history remains.
-- **Configurable & localized** — Every rule can be toggled individually in settings. UI strings automatically follow Obsidian's interface language (English fallback + Simplified and Traditional Chinese). Works on both desktop and mobile.
+- **Reliable shrink history & optional structured shrink** — Steps cleanly back through every expansion level—including from full-document selections and notes with YAML frontmatter / Live Preview properties—and optionally peels manual selections inward layer by layer when no history exists before collapsing to a cursor.
+- **Configurable & localized** — Every rule, heading trailing blank-line strategy, structured shrink fallback, and custom paired delimiters (`<...>`, `{{...}}`, `::...::`, `<%...%>`) can be configured individually in settings. UI strings automatically follow Obsidian's interface language (English fallback + Simplified and Traditional Chinese). Works on both desktop and mobile.
 
 ---
 
@@ -134,6 +134,14 @@ Open **Settings → Quick Expand Selection** to enable or disable individual exp
 | **Code blocks** | On | Use IDE-style pair/line/body/fence expansion inside fenced code blocks. |
 | **LaTeX** | On | Recognize inline math (`$...$`, `\(...\)`), display math (`$$...$$`, `\[...\]`), and `\begin{...}...\end{...}` environments. |
 | **Heading hierarchy** | On | Expand the current heading line and progressively through enclosing heading sections. |
+
+### Advanced Behavior
+
+| Setting | Default | Behavior |
+| :--- | :---: | :--- |
+| **Structured shrink without history** | Off | When shrinking a manual selection with no expansion history, peel inward by one structural layer (`**bold**` → `bold`, `(foo)` → `foo`, full line → trimmed content) before collapsing to the cursor. |
+| **Heading section trailing blank lines** | Include | Choose whether heading sections include trailing blank lines before the next heading (`Include`, `Exclude`, or `Two-stage` which selects content without trailing blank lines first and full section next). |
+| **Custom paired delimiters** | Empty | Add custom open/close delimiter pairs separated by commas or newlines (e.g., `<...>`, `{{...}}`, `::...::`, `<%...%>`) for HTML, Templater, Dataview, or template syntax. |
 
 You can also use **Reset expansion history** in settings to clear stored expansion history across open editors.
 

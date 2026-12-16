@@ -16,6 +16,11 @@ const DEFAULT_RULES = {
     latex: true,
     heading: true
 };
+const DEFAULT_SELECTION_OPTIONS = {
+    structuredShrink: false,
+    headingTrailingBlankLines: "include",
+    customPairs: ""
+};
 function getSelectionRange(selection) {
     return {
         from: Math.min(selection.anchor, selection.head),
@@ -24,6 +29,63 @@ function getSelectionRange(selection) {
 }
 function getDefaultSelectionRules() {
     return { ...DEFAULT_RULES };
+}
+function getDefaultSelectionOptions() {
+    return { ...DEFAULT_SELECTION_OPTIONS };
+}
+function isHeadingTrailingBlankLinesStrategy(value) {
+    return value === "include" || value === "exclude" || value === "two-stage";
+}
+function normalizeSelectionOptions(input) {
+    const options = getDefaultSelectionOptions();
+    if (!input)
+        return options;
+    if (typeof input.structuredShrink === "boolean") {
+        options.structuredShrink = input.structuredShrink;
+    }
+    if (isHeadingTrailingBlankLinesStrategy(input.headingTrailingBlankLines)) {
+        options.headingTrailingBlankLines = input.headingTrailingBlankLines;
+    }
+    if (typeof input.customPairs === "string") {
+        options.customPairs = input.customPairs;
+    }
+    return options;
+}
+function parseCustomPairs(raw) {
+    if (!raw || typeof raw !== "string")
+        return [];
+    const entries = raw.split(/[,;\n\r]+/u);
+    const seen = new Set();
+    const pairs = [];
+    for (const rawEntry of entries) {
+        const entry = rawEntry.trim();
+        if (!entry)
+            continue;
+        let open = "";
+        let close = "";
+        const ellipsisMatch = entry.match(/^(.+?)(?:\.\.\.|…)(.+)$/u);
+        if (ellipsisMatch) {
+            open = ellipsisMatch[1].trim();
+            close = ellipsisMatch[2].trim();
+        }
+        else {
+            const parts = entry.split(/\s+/u).filter(Boolean);
+            if (parts.length === 2) {
+                open = parts[0];
+                close = parts[1];
+            }
+        }
+        if (!open || !close || /[\r\n]/u.test(open) || /[\r\n]/u.test(close))
+            continue;
+        const key = `${open}\0${close}`;
+        if (seen.has(key))
+            continue;
+        seen.add(key);
+        pairs.push({ open, close });
+    }
+    // Prefer longer delimiters first so e.g. `{{...}}` / `<%...%>` are checked alongside `{...}` / `<...>`
+    pairs.sort((a, b) => b.open.length + b.close.length - (a.open.length + a.close.length));
+    return pairs;
 }
 function normalizeSelectionRules(input) {
     const rules = getDefaultSelectionRules();
@@ -853,8 +915,11 @@ function findNextLuaCloseFromIndex(closeIndex, eqCount, minPos) {
     }
     return result;
 }
-function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, language = "") {
+function scanCodePairs(text, range, scope = { from: 0, to: text.length }, language = "", collectDetails = false) {
     const ranges = [];
+    const bracketPairs = [];
+    const skippedSpans = [];
+    const stringInnerScopes = [];
     const bracketStack = [];
     const codeClosingToOpening = { ")": "(", "]": "[", "}": "{" };
     const syntax = getCodeLanguageSyntax(language);
@@ -876,6 +941,12 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             }
             if (character === activeQuote && !isEscaped(text, index)) {
                 pushPairWithInner(ranges, quoteStart, quoteStart + 1, index, index + 1, range);
+                if (collectDetails) {
+                    skippedSpans.push({ from: quoteStart, to: index + 1 });
+                    if (quoteStart + 1 < index) {
+                        stringInnerScopes.push({ from: quoteStart + 1, to: index });
+                    }
+                }
                 activeQuote = null;
                 quoteStart = -1;
             }
@@ -887,7 +958,11 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             index + 1 < scope.to &&
             text[index + 1] === "/" &&
             isSlashLineComment(text, index, scope.from, syntax)) {
+            const commentStart = index;
             index = skipToLineEnd(text, index + 2, scope.to);
+            if (collectDetails) {
+                skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+            }
             continue;
         }
         if (syntax.blockComment &&
@@ -898,6 +973,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
                 if (nestedBlockCloseFallback !== null) {
                     const cachedEnd = nestedBlockCloseFallback.get(index);
                     if (cachedEnd !== undefined) {
+                        if (collectDetails)
+                            skippedSpans.push({ from: index, to: cachedEnd });
                         index = cachedEnd - 1;
                         continue;
                     }
@@ -905,6 +982,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
                 else if (hasBlockCommentClose) {
                     const result = findNestedBlockCommentEnd(text, index, scope.to, "/", "*", "*", "/");
                     if (result.closedEnd !== -1) {
+                        if (collectDetails)
+                            skippedSpans.push({ from: index, to: result.closedEnd });
                         index = result.closedEnd - 1;
                         continue;
                     }
@@ -915,6 +994,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             else if (hasBlockCommentClose) {
                 const closeComment = text.indexOf("*/", index + 2);
                 if (closeComment !== -1 && closeComment + 2 <= scope.to) {
+                    if (collectDetails)
+                        skippedSpans.push({ from: index, to: closeComment + 2 });
                     index = closeComment + 1;
                     continue;
                 }
@@ -928,6 +1009,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             if (haskellCloseFallback !== null) {
                 const cachedEnd = haskellCloseFallback.get(index);
                 if (cachedEnd !== undefined) {
+                    if (collectDetails)
+                        skippedSpans.push({ from: index, to: cachedEnd });
                     index = cachedEnd - 1;
                     continue;
                 }
@@ -938,6 +1021,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             else if (hasHaskellCommentClose) {
                 const result = findNestedBlockCommentEnd(text, index, scope.to, "{", "-", "-", "}");
                 if (result.closedEnd !== -1) {
+                    if (collectDetails)
+                        skippedSpans.push({ from: index, to: result.closedEnd });
                     index = result.closedEnd - 1;
                     continue;
                 }
@@ -949,7 +1034,11 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             }
         }
         if (character === "#" && isHashLineComment(text, index, scope.from, scope.to, syntax)) {
+            const commentStart = index;
             index = skipToLineEnd(text, index + 1, scope.to);
+            if (collectDetails) {
+                skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+            }
             continue;
         }
         if (syntax.dashLineComment && character === "-" && index + 1 < scope.to && text[index + 1] === "-") {
@@ -979,12 +1068,18 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
                         }
                     }
                     if (closePos !== -1 && closePos + closeLen <= scope.to) {
+                        if (collectDetails)
+                            skippedSpans.push({ from: index, to: closePos + closeLen });
                         index = closePos + closeLen - 1;
                         continue;
                     }
                 }
             }
+            const commentStart = index;
             index = skipToLineEnd(text, index + 2, scope.to);
+            if (collectDetails) {
+                skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+            }
             continue;
         }
         if (character === "`" && index + 2 < scope.to && text[index + 1] === "`" && text[index + 2] === "`") {
@@ -1002,6 +1097,12 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             const closeBacktick = findClosingBacktick(text, index + 1, searchLimit, syntax.allowBacktickEscape);
             if (closeBacktick !== -1) {
                 pushPairWithInner(ranges, index, index + 1, closeBacktick, closeBacktick + 1, range);
+                if (collectDetails) {
+                    skippedSpans.push({ from: index, to: closeBacktick + 1 });
+                    if (index + 1 < closeBacktick) {
+                        stringInnerScopes.push({ from: index + 1, to: closeBacktick });
+                    }
+                }
                 index = closeBacktick;
             }
             else if (syntax.multilineBacktick) {
@@ -1025,12 +1126,27 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             if (bracketStack[stackIndex].opening !== opening)
                 continue;
             const openIndex = bracketStack[stackIndex].index;
-            pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+            if (collectDetails) {
+                if (openIndex <= range.from && index + 1 >= range.to) {
+                    bracketPairs.push({ openPos: openIndex, closePos: index });
+                }
+            }
+            else {
+                pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+            }
             bracketStack.splice(stackIndex, 1);
             break;
         }
     }
-    return sortRangesInnermostFirst(ranges);
+    return {
+        ranges: collectDetails ? ranges : sortRangesInnermostFirst(ranges),
+        bracketPairs,
+        skippedSpans,
+        stringInnerScopes
+    };
+}
+function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, language = "") {
+    return scanCodePairs(text, range, scope, language, false).ranges;
 }
 
 const FRONTMATTER_OPEN = /^---\s*$/u;
@@ -1942,11 +2058,19 @@ function headingLevelAt(context, index) {
     const match = context.lines[index].text.match(ATX_HEADING_LINE);
     return match ? match[1].length : null;
 }
+function getTrimmedSectionEndOffset(lines, startLine, endLine) {
+    let lastNonBlank = endLine;
+    while (lastNonBlank > startLine && isBlankLine(lines[lastNonBlank].text)) {
+        lastNonBlank -= 1;
+    }
+    return lines[lastNonBlank].end;
+}
 function parseDocumentHeadings(context) {
     const { lines, fences, frontmatter } = context;
     const headings = [];
     const stack = [];
-    const lastLineEnd = lines.length > 0 ? lines[lines.length - 1].end : 0;
+    const lastLineIndex = Math.max(0, lines.length - 1);
+    const lastLineEnd = lines.length > 0 ? lines[lastLineIndex].end : 0;
     let fenceCursor = 0;
     for (let index = 0; index < lines.length; index += 1) {
         if (isLineInsideFrontmatter(frontmatter, index))
@@ -1961,12 +2085,18 @@ function parseDocumentHeadings(context) {
         if (!match)
             continue;
         const level = match[1].length;
-        const prevLineEnd = index > 0 ? lines[index - 1].end : line.start;
+        const prevLineIndex = Math.max(0, index - 1);
+        const prevLineEnd = index > 0 ? lines[prevLineIndex].end : line.start;
         while (stack.length > 0 && headings[stack[stack.length - 1]].level >= level) {
             const closedIndex = stack.pop();
-            headings[closedIndex].range = {
-                from: headings[closedIndex].range.from,
+            const closedHeading = headings[closedIndex];
+            closedHeading.range = {
+                from: closedHeading.range.from,
                 to: prevLineEnd
+            };
+            closedHeading.trimmedRange = {
+                from: closedHeading.range.from,
+                to: getTrimmedSectionEndOffset(lines, closedHeading.line, prevLineIndex)
             };
         }
         const parentIndex = stack.length > 0 ? stack[stack.length - 1] : -1;
@@ -1975,6 +2105,10 @@ function parseDocumentHeadings(context) {
             line: index,
             level,
             range: { from: line.start, to: lastLineEnd },
+            trimmedRange: {
+                from: line.start,
+                to: lines.length > 0 ? getTrimmedSectionEndOffset(lines, index, lastLineIndex) : 0
+            },
             parentIndex
         });
         stack.push(headingIndex);
@@ -3676,9 +3810,184 @@ function getOverlappingSpans(spans, scope) {
     }
     return overlapping;
 }
-function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true, scope = { from: 0, to: text.length }, skipListMarker = true, includeInlineCode = true, documentInlineCodeSpans, documentObsidianComments) {
+function isSingleRepeatedChar(token) {
+    if (token.length === 0)
+        return false;
+    const ch = token[0];
+    for (let i = 1; i < token.length; i += 1) {
+        if (token[i] !== ch)
+            return false;
+    }
+    return true;
+}
+function overlapsSortedSpans(pos, end, spans, startIndex) {
+    for (let i = startIndex; i < spans.length; i += 1) {
+        const span = spans[i];
+        if (span.from >= end)
+            return false;
+        if (span.to > pos)
+            return true;
+    }
+    return false;
+}
+function countUnescapedRun(text, pos, limit, ch, skippedSpans, spanIndex) {
+    let count = 0;
+    while (pos + count < limit &&
+        text[pos + count] === ch &&
+        !isEscaped(text, pos + count) &&
+        !overlapsSortedSpans(pos + count, pos + count + 1, skippedSpans, spanIndex)) {
+        count += 1;
+    }
+    return count;
+}
+function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = [], claimedDelimiterSpansOut) {
+    if (customPairs.length === 0 || scope.from >= scope.to)
+        return [];
+    const ranges = [];
+    let effectiveSkipped = skippedSpans.length > 0 ? mergeSortedRanges(skippedSpans) : [];
+    for (const { open, close } of customPairs) {
+        const openLen = open.length;
+        const closeLen = close.length;
+        if (openLen === 0 || closeLen === 0)
+            continue;
+        const newlyClaimed = [];
+        if (open === close) {
+            const uniform = isSingleRepeatedChar(open);
+            const ch = open[0];
+            let openPos = -1;
+            let spanIndex = 0;
+            for (let pos = scope.from; pos + openLen <= scope.to; pos += 1) {
+                while (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].to <= pos) {
+                    spanIndex += 1;
+                }
+                if (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].from <= pos) {
+                    pos = effectiveSkipped[spanIndex].to - 1;
+                    spanIndex += 1;
+                    continue;
+                }
+                if (!text.startsWith(open, pos) || isEscaped(text, pos))
+                    continue;
+                if (overlapsSortedSpans(pos, pos + openLen, effectiveSkipped, spanIndex))
+                    continue;
+                if (uniform) {
+                    if (pos > scope.from && text[pos - 1] === ch && !isEscaped(text, pos - 1))
+                        continue;
+                    if (pos + openLen < scope.to && text[pos + openLen] === ch)
+                        continue;
+                }
+                if (openPos === -1) {
+                    openPos = pos;
+                    pos += openLen - 1;
+                }
+                else {
+                    pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + openLen, range);
+                    newlyClaimed.push({ from: openPos, to: openPos + openLen });
+                    newlyClaimed.push({ from: pos, to: pos + openLen });
+                    openPos = -1;
+                    pos += openLen - 1;
+                }
+            }
+        }
+        else {
+            const openUniform = openLen >= 2 && isSingleRepeatedChar(open);
+            const closeBeforeOpen = closeLen > openLen && close.startsWith(open);
+            const stack = [];
+            let spanIndex = 0;
+            let cachedRunEnd = -1;
+            const tryMatchOpen = (pos) => {
+                if (pos + openLen > scope.to || !text.startsWith(open, pos))
+                    return false;
+                if (overlapsSortedSpans(pos, pos + openLen, effectiveSkipped, spanIndex))
+                    return false;
+                if (openUniform) {
+                    // For uniform multi-char openers like `{{` in `{{{foo}}}`, leave extra remainder
+                    // chars (e.g. outer `{`) for shorter/built-in pairs so inner `{{foo}}` stays balanced.
+                    // Cache the contiguous run end so long opener runs stay strictly O(N).
+                    if (pos >= cachedRunEnd) {
+                        cachedRunEnd =
+                            pos + countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
+                    }
+                    if ((cachedRunEnd - pos) % openLen !== 0)
+                        return false;
+                }
+                stack.push(pos);
+                return true;
+            };
+            const tryMatchClose = (pos) => {
+                if (stack.length === 0 || pos + closeLen > scope.to || !text.startsWith(close, pos)) {
+                    return false;
+                }
+                if (overlapsSortedSpans(pos, pos + closeLen, effectiveSkipped, spanIndex))
+                    return false;
+                const openPos = stack.pop();
+                pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
+                // Preserve built-in Markdown link `[text](url)`, wikilink `[[...]]`, and embed `![[...]]`
+                // detection if user explicitly duplicates `(`, `[`, or `[[` in customPairs.
+                const isBuiltInLinkBracket = (open === "(" && close === ")") ||
+                    (open === "[" && close === "]") ||
+                    (open === "[[" &&
+                        close === "]]" &&
+                        openPos > scope.from &&
+                        text[openPos - 1] === "!" &&
+                        !isEscaped(text, openPos - 1));
+                if (!isBuiltInLinkBracket) {
+                    newlyClaimed.push({ from: openPos, to: openPos + openLen });
+                    newlyClaimed.push({ from: pos, to: pos + closeLen });
+                }
+                return true;
+            };
+            for (let pos = scope.from; pos < scope.to; pos += 1) {
+                while (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].to <= pos) {
+                    spanIndex += 1;
+                }
+                if (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].from <= pos) {
+                    pos = effectiveSkipped[spanIndex].to - 1;
+                    spanIndex += 1;
+                    continue;
+                }
+                if (isEscaped(text, pos))
+                    continue;
+                if (closeBeforeOpen) {
+                    if (tryMatchClose(pos)) {
+                        pos += closeLen - 1;
+                        continue;
+                    }
+                    if (tryMatchOpen(pos)) {
+                        pos += openLen - 1;
+                    }
+                }
+                else {
+                    if (tryMatchOpen(pos)) {
+                        pos += openLen - 1;
+                        continue;
+                    }
+                    if (tryMatchClose(pos)) {
+                        pos += closeLen - 1;
+                    }
+                }
+            }
+        }
+        if (newlyClaimed.length > 0) {
+            if (claimedDelimiterSpansOut) {
+                claimedDelimiterSpansOut.push(...newlyClaimed);
+            }
+            effectiveSkipped = mergeSortedRanges([...effectiveSkipped, ...newlyClaimed]);
+        }
+    }
+    return ranges;
+}
+function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true, scope = { from: 0, to: text.length }, skipListMarker = true, includeInlineCode = true, documentInlineCodeSpans, documentObsidianComments, customPairs) {
     if (!includeMarkdownDelimiters) {
-        return sortRangesInnermostFirst(addAsymmetricPairRanges(text, scope, range, [], false));
+        const claimedCustom = [];
+        const customRanges = customPairs && customPairs.length > 0
+            ? addCustomPairRanges(text, scope, range, customPairs, [], claimedCustom)
+            : [];
+        const asymSkipped = claimedCustom.length > 0 ? mergeSortedRanges(claimedCustom) : [];
+        const base = addAsymmetricPairRanges(text, scope, range, asymSkipped, false);
+        if (customRanges.length > 0) {
+            base.push(...customRanges);
+        }
+        return sortRangesInnermostFirst(base);
     }
     const inlineCodeSpans = includeInlineCode
         ? documentInlineCodeSpans
@@ -3696,9 +4005,19 @@ function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true,
     const outerSkippedSpans = overlappingComments.length > 0
         ? mergeSortedRanges([...inlineCodeSpans, ...overlappingComments])
         : inlineCodeSpans;
+    const claimedCustomDelimiters = [];
+    const customRanges = customPairs && customPairs.length > 0
+        ? addCustomPairRanges(text, scope, range, customPairs, outerSkippedSpans, claimedCustomDelimiters)
+        : [];
+    const builtInSkippedSpans = claimedCustomDelimiters.length > 0
+        ? mergeSortedRanges([...outerSkippedSpans, ...claimedCustomDelimiters])
+        : outerSkippedSpans;
     const tagExcludedSpans = [];
-    const ranges = addAsymmetricPairRanges(text, scope, range, outerSkippedSpans, includeInlineCode, includeInlineCode ? tagExcludedSpans : undefined);
-    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, outerSkippedSpans, skipListMarker));
+    const ranges = addAsymmetricPairRanges(text, scope, range, builtInSkippedSpans, includeInlineCode, includeInlineCode ? tagExcludedSpans : undefined);
+    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, builtInSkippedSpans, skipListMarker));
+    if (customRanges.length > 0) {
+        ranges.push(...customRanges);
+    }
     if (includeInlineCode) {
         const allTagSkipped = tagExcludedSpans.length > 0
             ? mergeSortedRanges([...outerSkippedSpans, ...tagExcludedSpans])
@@ -3723,7 +4042,7 @@ function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true,
                 to: Math.min(scope.to, containingComment.innerRange.to)
             };
             if (localScope.from < localScope.to) {
-                ranges.push(...addSurroundingPairRanges(text, range, true, localScope, false, true, documentInlineCodeSpans, []));
+                ranges.push(...addSurroundingPairRanges(text, range, true, localScope, false, true, documentInlineCodeSpans, [], customPairs));
             }
         }
     }
@@ -3737,7 +4056,7 @@ function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true,
             to: containingInlineCode.contentTo
         };
         if (contentScope.from < contentScope.to) {
-            ranges.push(...addSurroundingPairRanges(text, range, true, contentScope, false, false));
+            ranges.push(...addSurroundingPairRanges(text, range, true, contentScope, false, false, undefined, undefined, customPairs));
         }
     }
     return sortRangesInnermostFirst(ranges);
@@ -4612,8 +4931,10 @@ function expandParagraph(context, range, rules) {
     }
     return { from: lines[first].start, to: lines[last].end };
 }
-function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedContext) {
+function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedContext, inputOptions = DEFAULT_SELECTION_OPTIONS) {
     const rules = normalizeSelectionRules(inputRules);
+    const options = normalizeSelectionOptions(inputOptions);
+    const customPairs = rules.pairs ? parseCustomPairs(options.customPairs) : [];
     const current = normalizeRange(getSelectionRange(selection), text.length);
     const context = sharedContext && sharedContext.text === text ? sharedContext : createDocumentContext(text);
     const candidates = [];
@@ -4646,7 +4967,25 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         : [];
     const headingRanges = [];
     for (let idx = headingIdx; idx !== -1; idx = headings[idx].parentIndex) {
-        headingRanges.push(headings[idx].range);
+        const heading = headings[idx];
+        if (options.headingTrailingBlankLines === "exclude") {
+            if (rangeContains(heading.trimmedRange, current)) {
+                headingRanges.push(heading.trimmedRange);
+            }
+            else {
+                headingRanges.push(heading.range);
+            }
+        }
+        else if (options.headingTrailingBlankLines === "two-stage") {
+            if (heading.trimmedRange.to < heading.range.to &&
+                rangeContains(heading.trimmedRange, current)) {
+                headingRanges.push(heading.trimmedRange);
+            }
+            headingRanges.push(heading.range);
+        }
+        else {
+            headingRanges.push(heading.range);
+        }
     }
     if (current.from === current.to) {
         candidates.push(expandWord(text, cursor, context.lineGraphemes, rules.subword));
@@ -4659,7 +4998,55 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 candidates.push(wordRun);
             }
         }
-        const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
+        let codePairs;
+        if (customPairs.length > 0) {
+            const scan = scanCodePairs(text, current, codeScope, fenceContext.language, true);
+            const claimedCustomSpans = [];
+            const customCodeRanges = addCustomPairRanges(text, codeScope, current, customPairs, scan.skippedSpans, claimedCustomSpans);
+            const containingStringInner = scan.stringInnerScopes.find((inner) => rangeContains(inner, current));
+            if (containingStringInner) {
+                customCodeRanges.push(...addCustomPairRanges(text, containingStringInner, current, customPairs));
+            }
+            claimedCustomSpans.sort((a, b) => a.from - b.from || a.to - b.to);
+            const mergedClaimed = [];
+            for (const span of claimedCustomSpans) {
+                const last = mergedClaimed[mergedClaimed.length - 1];
+                if (last && span.from <= last.to) {
+                    last.to = Math.max(last.to, span.to);
+                }
+                else {
+                    mergedClaimed.push({ from: span.from, to: span.to });
+                }
+            }
+            const isOffsetClaimed = (offset) => {
+                let low = 0;
+                let high = mergedClaimed.length - 1;
+                while (low <= high) {
+                    const mid = (low + high) >>> 1;
+                    const span = mergedClaimed[mid];
+                    if (offset < span.from) {
+                        high = mid - 1;
+                    }
+                    else if (offset >= span.to) {
+                        low = mid + 1;
+                    }
+                    else {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            codePairs = [...scan.ranges, ...customCodeRanges];
+            for (const bp of scan.bracketPairs) {
+                if (!isOffsetClaimed(bp.openPos) && !isOffsetClaimed(bp.closePos)) {
+                    pushPairWithInner(codePairs, bp.openPos, bp.openPos + 1, bp.closePos, bp.closePos + 1, current);
+                }
+            }
+            sortRangesInnermostFirst(codePairs);
+        }
+        else {
+            codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
+        }
         const codeLine = getCodeLineRange(text, current);
         const inlinePairs = codeLine
             ? codePairs.filter((pair) => rangeContains(codeLine, pair))
@@ -4685,7 +5072,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 }
             }
             if (rules.pairs) {
-                candidates.push(...addSurroundingPairRanges(text, current, true, frontmatterInfo.inlineScope, false, false));
+                candidates.push(...addSurroundingPairRanges(text, current, true, frontmatterInfo.inlineScope, false, false, undefined, undefined, customPairs));
             }
             candidates.push(expandWordRun(text, current, context.lineGraphemes));
         }
@@ -4700,7 +5087,9 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             }
         }
         candidates.push(...sortRangesInnermostFirst([
-            ...(rules.pairs ? addSurroundingPairRanges(text, current, false, latexScope) : []),
+            ...(rules.pairs
+                ? addSurroundingPairRanges(text, current, false, latexScope, true, true, undefined, undefined, customPairs)
+                : []),
             ...latexRanges
         ]));
         const tableRanges = tableInfo && tableInfo.ranges.some((range) => rangeContains(range, current))
@@ -4741,7 +5130,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 }
             }
             const cellPairs = rules.pairs
-                ? addSurroundingPairRanges(text, current, true, cellScope, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                ? addSurroundingPairRanges(text, current, true, cellScope, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs)
                 : [];
             const cellSentences = rules.sentence
                 ? findContainingSentenceRanges(context, current, cellScope)
@@ -4776,7 +5165,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                         }
                     }
                     const itemPairs = rules.pairs
-                        ? addSurroundingPairRanges(text, current, true, itemContentScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                        ? addSurroundingPairRanges(text, current, true, itemContentScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs)
                         : [];
                     const itemSentences = rules.sentence
                         ? findContainingSentenceRanges(context, current, itemContentScope)
@@ -4796,7 +5185,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             if (rules.pairs && current.from !== current.to) {
                 const containingSpan = getDocumentInlineCodeSpans(context).find((span) => rangeContains(span, current));
                 if (containingSpan) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan]));
+                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan], undefined, customPairs));
                 }
             }
             if (rules.line) {
@@ -4821,7 +5210,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                     (rules.pairs &&
                         isLineObsidianCommentDelimiter(context, idx, blockquoteStructure.lineInfos[idx]?.prefixLength ?? 0)));
                 const quotePairs = rules.pairs && quotePairScope && rangeContains(quotePairScope, current)
-                    ? addSurroundingPairRanges(text, current, true, quotePairScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                    ? addSurroundingPairRanges(text, current, true, quotePairScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs)
                     : [];
                 const singleLineQuoteSentences = [];
                 if (rules.sentence && quotePairScope) {
@@ -4886,7 +5275,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             if (rules.pairs && current.from !== current.to) {
                 const containingSpan = getDocumentInlineCodeSpans(context).find((span) => rangeContains(span, current));
                 if (containingSpan) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan]));
+                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan], undefined, customPairs));
                 }
             }
             if (rules.line) {
@@ -4906,7 +5295,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                     }
                 }
                 const headingPairs = rules.pairs
-                    ? addSurroundingPairRanges(text, current, true, headingLineScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                    ? addSurroundingPairRanges(text, current, true, headingLineScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs)
                     : [];
                 let headingSentences = [];
                 if (rules.sentence) {
@@ -4944,7 +5333,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 }
             }
             const pairRanges = rules.pairs
-                ? addSurroundingPairRanges(text, current, true, paragraphScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context))
+                ? addSurroundingPairRanges(text, current, true, paragraphScope, true, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs)
                 : [];
             const sentenceRanges = rules.sentence
                 ? findContainingSentenceRanges(context, current, paragraphScope, !rules.line)
@@ -5019,6 +5408,176 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         }
     }
     return current;
+}
+
+const MAX_REPLAY_STEPS = 32;
+const SEED_SCAN_LIMIT = 256;
+function snapOffLowSurrogate(text, offset, min) {
+    if (offset > min && offset < text.length) {
+        const code = text.charCodeAt(offset);
+        if (code >= 0xdc00 && code <= 0xdfff) {
+            return offset - 1;
+        }
+    }
+    return offset;
+}
+function collectSeedOffsets(text, range) {
+    const seeds = [];
+    const pushUnique = (offset) => {
+        const safe = snapOffLowSurrogate(text, offset, range.from);
+        if (safe >= range.from && safe < range.to && !seeds.includes(safe)) {
+            seeds.push(safe);
+        }
+    };
+    // 1. First non-underscore word character inside range (skips leading syntax markers like **, __, [[, -, >, |, {{)
+    const scanEnd = Math.min(range.to, range.from + SEED_SCAN_LIMIT);
+    for (let pos = range.from; pos < scanEnd;) {
+        const cp = getCodePointAt(text, pos);
+        if (!cp)
+            break;
+        if (isWord(cp) && cp !== "_") {
+            pushUnique(pos);
+            break;
+        }
+        pos += cp.length;
+    }
+    // 2. Midpoint inside range (reaches body of callouts, fenced blocks, multi-line containers, empty-word pairs)
+    const mid = Math.floor((range.from + range.to) / 2);
+    pushUnique(mid);
+    // 3. First non-underscore word character near midpoint if midpoint landed on whitespace/punctuation
+    const midScanEnd = Math.min(range.to, mid + SEED_SCAN_LIMIT);
+    for (let pos = mid; pos < midScanEnd;) {
+        const cp = getCodePointAt(text, pos);
+        if (!cp)
+            break;
+        if (isWord(cp) && cp !== "_") {
+            pushUnique(pos);
+            break;
+        }
+        pos += cp.length;
+    }
+    return seeds;
+}
+function isTrivialSingleSymbolPeel(text, outer, inner) {
+    if (outer.to - outer.from !== 2 || inner.to - inner.from !== 1)
+        return false;
+    const cp = getCodePointAt(text, inner.from);
+    return cp.length > 0 && !isWord(cp);
+}
+/**
+ * Peels inward by one structural layer strictly contained inside `selection`
+ * when no expansion history exists. Returns `null` if no smaller structural
+ * range can be found (signaling the caller to collapse to `head`).
+ */
+function shrinkSelection(text, selection, inputRules = DEFAULT_RULES, sharedContext, inputOptions = DEFAULT_SELECTION_OPTIONS) {
+    const current = normalizeRange(getSelectionRange(selection), text.length);
+    if (current.to - current.from <= 1)
+        return null;
+    const baseRules = normalizeSelectionRules(inputRules);
+    // Disable intermediate whitespace/punctuation boundary expansion during structured shrink
+    // replay so shrinking never lands on ragged boundary fragments like "(a) + (" or "foo ".
+    const rules = {
+        ...baseRules,
+        whitespace: false,
+        punctuation: false
+    };
+    const options = normalizeSelectionOptions(inputOptions);
+    const customPairs = baseRules.pairs ? parseCustomPairs(options.customPairs) : [];
+    const context = sharedContext && sharedContext.text === text ? sharedContext : createDocumentContext(text);
+    const candidates = [];
+    const pushCandidate = (candidate) => {
+        if (!candidate)
+            return;
+        if (candidate.from >= candidate.to)
+            return;
+        if (!rangeContains(current, candidate))
+            return;
+        if (candidate.from === current.from && candidate.to === current.to)
+            return;
+        if (isTrivialSingleSymbolPeel(text, current, candidate))
+            return;
+        candidates.push(candidate);
+    };
+    // 1. Peel single trailing line break (e.g. Cmd+L line selection) unless multiple trailing
+    //    newlines are present (in which case outer whitespace / trimmed heading range peels cleanly).
+    if (text[current.to - 1] === "\n") {
+        const withoutNewlineEnd = current.to - 2 >= current.from && text[current.to - 2] === "\r"
+            ? current.to - 2
+            : current.to - 1;
+        if (withoutNewlineEnd > current.from && text[withoutNewlineEnd - 1] !== "\n") {
+            pushCandidate({ from: current.from, to: withoutNewlineEnd });
+        }
+    }
+    const trimmed = trimOuterWhitespace(text, current);
+    if (trimmed.from < trimmed.to && (trimmed.from > current.from || trimmed.to < current.to)) {
+        pushCandidate(trimmed);
+    }
+    // 2. Direct matched-pair outer peeling in prose (handles underscore emphasis like `__bold__`,
+    //    `_italic_`, `___both___`, `__a b__`, and word-char custom pairs that `expandWord` treats as a single word).
+    //    Skip Markdown emphasis peeling inside fenced code blocks, LaTeX math, and YAML frontmatter.
+    const seeds = collectSeedOffsets(text, current);
+    const insideNonProseBlock = (baseRules.code && findContainingFenceContext(context, current) !== null) ||
+        (context.frontmatter !== null && rangeContains(context.frontmatter.range, current)) ||
+        (baseRules.latex && findContainingLatexRanges(context, current).length > 0);
+    if (baseRules.pairs && current.to - current.from > 2 && !insideNonProseBlock) {
+        const probeOffset = snapOffLowSurrogate(text, Math.floor((current.from + current.to) / 2), current.from);
+        const probeEnd = Math.min(current.to, probeOffset + Math.max(1, getCodePointAt(text, probeOffset).length));
+        const pairRanges = addSurroundingPairRanges(text, { from: probeOffset, to: probeEnd }, true, current, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs);
+        const hasExactOuterPair = pairRanges.some((r) => r.from === current.from && r.to === current.to);
+        if (hasExactOuterPair) {
+            for (const r of pairRanges) {
+                if (r.from > current.from && r.to < current.to) {
+                    pushCandidate(r);
+                }
+            }
+        }
+    }
+    // 3. Replay expandSelection from interior seeds to find the exact largest structural layer inside `current`
+    for (const seed of seeds) {
+        let state = { anchor: seed, head: seed };
+        let lastInside = null;
+        let reachedExactCurrent = false;
+        for (let step = 0; step < MAX_REPLAY_STEPS; step += 1) {
+            const next = expandSelection(text, state, rules, context, options);
+            if (next.from === state.anchor && next.to === state.head)
+                break;
+            if (next.from === current.from && next.to === current.to) {
+                reachedExactCurrent = true;
+                break;
+            }
+            if (!rangeContains(current, next)) {
+                break;
+            }
+            lastInside = next;
+            state = { anchor: next.from, head: next.to };
+        }
+        if (lastInside) {
+            if (reachedExactCurrent) {
+                pushCandidate(lastInside);
+            }
+            else {
+                // When replay escaped a partial manual selection (e.g. "foo bar"), avoid returning a
+                // dangling whitespace-padded fragment like "foo " if trimming yields a clean inner token.
+                const cleanInside = trimOuterWhitespace(text, lastInside);
+                pushCandidate(cleanInside.from < cleanInside.to ? cleanInside : lastInside);
+            }
+        }
+    }
+    if (candidates.length === 0)
+        return null;
+    // Pick the largest strictly-contained structural range, breaking length ties in favor of
+    // strictly interior ranges (e.g. `a b` over `__a` inside `__a b__`).
+    candidates.sort((left, right) => {
+        const lengthDiff = right.to - right.from - (left.to - left.from);
+        if (lengthDiff !== 0)
+            return lengthDiff;
+        const leftInterior = left.from > current.from && left.to < current.to ? 1 : 0;
+        const rightInterior = right.from > current.from && right.to < current.to ? 1 : 0;
+        if (rightInterior !== leftInterior)
+            return rightInterior - leftInterior;
+        return left.from - right.from;
+    });
+    return candidates[0];
 }
 
 function createEditorAdapter(editor) {
@@ -5126,7 +5685,7 @@ function ensureEditorHistory(existing, text, current) {
     }
     return existing;
 }
-function expandWithHistory(existing, adapter, rules) {
+function expandWithHistory(existing, adapter, rules, options = getDefaultSelectionOptions()) {
     const text = adapter.getText();
     const current = adapter.getSelections();
     if (current.length === 0) {
@@ -5138,7 +5697,7 @@ function expandWithHistory(existing, adapter, rules) {
         : createDocumentContext(text);
     history.context = context;
     const next = current.map((selection) => {
-        const nextRange = expandSelection(text, selection, rules, context);
+        const nextRange = expandSelection(text, selection, rules, context, options);
         return selection.anchor <= selection.head
             ? { anchor: nextRange.from, head: nextRange.to }
             : { anchor: nextRange.to, head: nextRange.from };
@@ -5154,20 +5713,40 @@ function expandWithHistory(existing, adapter, rules) {
     }
     return history;
 }
-function shrinkWithHistory(existing, adapter) {
+function shrinkWithoutHistory(text, current, history, rules, options) {
+    if (!options.structuredShrink || !current.some((s) => Math.abs(s.head - s.anchor) > 1)) {
+        return { next: collapseSelections(current), context: history.context };
+    }
+    const context = history.context && history.context.text === text
+        ? history.context
+        : createDocumentContext(text);
+    const next = current.map((selection) => {
+        const shrunk = shrinkSelection(text, selection, rules, context, options);
+        if (!shrunk) {
+            return { anchor: selection.head, head: selection.head };
+        }
+        return selection.anchor <= selection.head
+            ? { anchor: shrunk.from, head: shrunk.to }
+            : { anchor: shrunk.to, head: shrunk.from };
+    });
+    return { next, context };
+}
+function shrinkWithHistory(existing, adapter, rules = getDefaultSelectionRules(), inputOptions = getDefaultSelectionOptions()) {
     const text = adapter.getText();
     const current = adapter.getSelections();
     if (current.length === 0) {
         return existing ?? { text, snapshots: [] };
     }
+    const options = normalizeSelectionOptions(inputOptions);
     const history = ensureEditorHistory(existing, text, current);
     if (history.snapshots.length <= 1) {
-        const collapsed = collapseSelections(current);
-        adapter.setSelections(collapsed);
+        const { next, context } = shrinkWithoutHistory(text, current, history, rules, options);
+        adapter.setSelections(next);
         const applied = adapter.getSelections();
-        return history.context
-            ? { text, snapshots: [applied.length > 0 ? applied : collapsed], context: history.context }
-            : { text, snapshots: [applied.length > 0 ? applied : collapsed] };
+        const recorded = applied.length > 0 ? applied : next;
+        return context
+            ? { text, snapshots: [recorded], context }
+            : { text, snapshots: [recorded] };
     }
     // Pop current snapshot and find the most recent distinct prior snapshot
     history.snapshots.pop();
@@ -5181,12 +5760,13 @@ function shrinkWithHistory(existing, adapter) {
         history.snapshots.pop();
     }
     if (!target) {
-        const collapsed = collapseSelections(current);
-        adapter.setSelections(collapsed);
+        const { next, context } = shrinkWithoutHistory(text, current, history, rules, options);
+        adapter.setSelections(next);
         const applied = adapter.getSelections();
-        return history.context
-            ? { text, snapshots: [applied.length > 0 ? applied : collapsed], context: history.context }
-            : { text, snapshots: [applied.length > 0 ? applied : collapsed] };
+        const recorded = applied.length > 0 ? applied : next;
+        return context
+            ? { text, snapshots: [recorded], context }
+            : { text, snapshots: [recorded] };
     }
     adapter.setSelections(target);
     const applied = adapter.getSelections();
@@ -5217,9 +5797,22 @@ const en = {
     },
     settings: {
         heading: "Expansion rules",
+        advancedHeading: "Advanced behavior",
         descriptionName: "About",
         description: "Expand and shrink selection commands appear in Obsidian's Hotkeys settings. The rules below affect their expansion order.",
         aliases: ["Expansion rules", "Selection range"],
+        structuredShrink: "Structured shrink without history",
+        structuredShrinkDescription: "When shrinking a manual selection with no expansion history, peel inward by one structural layer before collapsing to the cursor.",
+        headingTrailingBlankLines: "Heading section trailing blank lines",
+        headingTrailingBlankLinesDescription: "Choose whether expanding a heading section includes blank lines before the next heading.",
+        headingTrailingBlankLinesOptions: {
+            include: "Include trailing blank lines (default)",
+            exclude: "Exclude trailing blank lines",
+            "two-stage": "Two-stage (exclude first, then include)"
+        },
+        customPairs: "Custom paired delimiters",
+        customPairsDescription: "Additional delimiter pairs separated by commas or newlines (e.g. <...>, {{...}}, ::...::, <%...%>).",
+        customPairsPlaceholder: "<...>, {{...}}, ::...::",
         resetHistory: "Reset expansion history",
         resetHistoryDescription: "Clear the expansion history for the current editor.",
         resetButton: "Reset"
@@ -5249,9 +5842,22 @@ const zhCn = {
     },
     settings: {
         heading: "扩选规则",
+        advancedHeading: "高级行为",
         descriptionName: "说明",
         description: "扩选和缩选命令会出现在 Obsidian 的快捷键设置中。下面的规则会影响扩选顺序。",
         aliases: ["扩选规则", "选择范围"],
+        structuredShrink: "无历史时结构化缩选",
+        structuredShrinkDescription: "对手动选中的文本直接执行缩选且无扩选历史时，先向内剥离一层结构，再在无更小结构时折叠回光标。",
+        headingTrailingBlankLines: "标题章节尾部空行策略",
+        headingTrailingBlankLinesDescription: "控制扩选标题章节时是否包含下一个标题之前的尾部空行。",
+        headingTrailingBlankLinesOptions: {
+            include: "包含尾部空行（默认）",
+            exclude: "不包含尾部空行",
+            "two-stage": "两段式（先不含尾部空行，再包含）"
+        },
+        customPairs: "自定义成对定界符",
+        customPairsDescription: "使用逗号或换行分隔额外的成对符号（例如 <...>、{{...}}、::...::、<%...%>）。",
+        customPairsPlaceholder: "<...>, {{...}}, ::...::",
         resetHistory: "重置扩选历史",
         resetHistoryDescription: "清除当前编辑器中的扩选层级记录。",
         resetButton: "重置"
@@ -5281,9 +5887,22 @@ const zhTw = {
     },
     settings: {
         heading: "擴大選取規則",
+        advancedHeading: "進階行為",
         descriptionName: "說明",
         description: "擴大選取與縮小選取命令會出現在 Obsidian 的快速鍵設定中。下方規則會影響擴大選取順序。",
         aliases: ["擴大選取規則", "選取範圍"],
+        structuredShrink: "無紀錄時結構化縮小選取",
+        structuredShrinkDescription: "對手動選取的文字直接縮小選取且無擴大紀錄時，先向內剝離一層結構，無更小結構時再摺疊回游標。",
+        headingTrailingBlankLines: "標題章節尾端空行策略",
+        headingTrailingBlankLinesDescription: "控制擴大選取標題章節時是否包含下一個標題之前的尾端空行。",
+        headingTrailingBlankLinesOptions: {
+            include: "包含尾端空行（預設）",
+            exclude: "不包含尾端空行",
+            "two-stage": "兩段式（先不含尾端空行，再包含）"
+        },
+        customPairs: "自訂成對定界符號",
+        customPairsDescription: "使用逗號或換行分隔額外的成對符號（例如 <...>、{{...}}、::...::、<%...%>）。",
+        customPairsPlaceholder: "<...>, {{...}}, ::...::",
         resetHistory: "重設擴大選取紀錄",
         resetHistoryDescription: "清除目前編輯器中的擴大選取層級紀錄。",
         resetButton: "重設"
@@ -5343,6 +5962,7 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
     getSettingDefinitions() {
         const strings = getLocaleStrings();
         const defaults = getDefaultSelectionRules();
+        const optionDefaults = getDefaultSelectionOptions();
         const ruleKeys = Object.keys(defaults);
         return [
             {
@@ -5365,7 +5985,46 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
                                 defaultValue: defaults[key]
                             }
                         };
-                    }),
+                    })
+                ]
+            },
+            {
+                type: "group",
+                heading: strings.settings.advancedHeading,
+                items: [
+                    {
+                        name: strings.settings.structuredShrink,
+                        desc: strings.settings.structuredShrinkDescription,
+                        aliases: strings.settings.aliases,
+                        control: {
+                            type: "toggle",
+                            key: "structuredShrink",
+                            defaultValue: optionDefaults.structuredShrink
+                        }
+                    },
+                    {
+                        name: strings.settings.headingTrailingBlankLines,
+                        desc: strings.settings.headingTrailingBlankLinesDescription,
+                        aliases: strings.settings.aliases,
+                        control: {
+                            type: "dropdown",
+                            key: "headingTrailingBlankLines",
+                            defaultValue: optionDefaults.headingTrailingBlankLines,
+                            options: strings.settings.headingTrailingBlankLinesOptions
+                        }
+                    },
+                    {
+                        name: strings.settings.customPairs,
+                        desc: strings.settings.customPairsDescription,
+                        aliases: strings.settings.aliases,
+                        control: {
+                            type: "textarea",
+                            key: "customPairs",
+                            defaultValue: optionDefaults.customPairs,
+                            placeholder: strings.settings.customPairsPlaceholder,
+                            rows: 2
+                        }
+                    },
                     {
                         name: strings.settings.resetHistory,
                         desc: strings.settings.resetHistoryDescription,
@@ -5377,20 +6036,50 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
     }
     getControlValue(key) {
         const rule = this.getRuleKey(key);
-        if (!rule)
-            return undefined;
-        return this.plugin.settings.rules[rule] ?? getDefaultSelectionRules()[rule];
+        if (rule) {
+            return this.plugin.settings.rules[rule] ?? getDefaultSelectionRules()[rule];
+        }
+        const optionDefaults = getDefaultSelectionOptions();
+        if (key === "structuredShrink") {
+            return this.plugin.settings.structuredShrink ?? optionDefaults.structuredShrink;
+        }
+        if (key === "headingTrailingBlankLines") {
+            return (this.plugin.settings.headingTrailingBlankLines ??
+                optionDefaults.headingTrailingBlankLines);
+        }
+        if (key === "customPairs") {
+            return this.plugin.settings.customPairs ?? optionDefaults.customPairs;
+        }
+        return undefined;
     }
     async setControlValue(key, value) {
         const rule = this.getRuleKey(key);
-        if (!rule || typeof value !== "boolean")
+        if (rule) {
+            if (typeof value !== "boolean")
+                return;
+            this.plugin.settings.rules[rule] = value;
+            await this.plugin.saveSettings();
             return;
-        this.plugin.settings.rules[rule] = value;
-        await this.plugin.saveSettings();
+        }
+        if (key === "structuredShrink" && typeof value === "boolean") {
+            this.plugin.settings.structuredShrink = value;
+            await this.plugin.saveSettings();
+            return;
+        }
+        if (key === "headingTrailingBlankLines" && isHeadingTrailingBlankLinesStrategy(value)) {
+            this.plugin.settings.headingTrailingBlankLines = value;
+            await this.plugin.saveSettings();
+            return;
+        }
+        if (key === "customPairs" && typeof value === "string") {
+            this.plugin.settings.customPairs = value;
+            await this.plugin.saveSettings();
+        }
     }
     display() {
         const strings = getLocaleStrings();
         const defaults = getDefaultSelectionRules();
+        const optionDefaults = getDefaultSelectionOptions();
         const ruleKeys = Object.keys(defaults);
         const { containerEl } = this;
         containerEl.empty();
@@ -5416,6 +6105,47 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
             });
         });
         new obsidian.Setting(containerEl)
+            .setName(strings.settings.advancedHeading)
+            .setHeading();
+        new obsidian.Setting(containerEl)
+            .setName(strings.settings.structuredShrink)
+            .setDesc(strings.settings.structuredShrinkDescription)
+            .addToggle((toggle) => {
+            toggle
+                .setValue(this.plugin.settings.structuredShrink ?? optionDefaults.structuredShrink)
+                .onChange(async (value) => {
+                this.plugin.settings.structuredShrink = value;
+                await this.plugin.saveSettings();
+            });
+        });
+        new obsidian.Setting(containerEl)
+            .setName(strings.settings.headingTrailingBlankLines)
+            .setDesc(strings.settings.headingTrailingBlankLinesDescription)
+            .addDropdown((dropdown) => {
+            dropdown
+                .addOptions(strings.settings.headingTrailingBlankLinesOptions)
+                .setValue(this.plugin.settings.headingTrailingBlankLines ??
+                optionDefaults.headingTrailingBlankLines)
+                .onChange(async (value) => {
+                if (!isHeadingTrailingBlankLinesStrategy(value))
+                    return;
+                this.plugin.settings.headingTrailingBlankLines = value;
+                await this.plugin.saveSettings();
+            });
+        });
+        new obsidian.Setting(containerEl)
+            .setName(strings.settings.customPairs)
+            .setDesc(strings.settings.customPairsDescription)
+            .addTextArea((textarea) => {
+            textarea
+                .setPlaceholder(strings.settings.customPairsPlaceholder)
+                .setValue(this.plugin.settings.customPairs ?? optionDefaults.customPairs)
+                .onChange(async (value) => {
+                this.plugin.settings.customPairs = value;
+                await this.plugin.saveSettings();
+            });
+        });
+        new obsidian.Setting(containerEl)
             .setName(strings.settings.resetHistory)
             .setDesc(strings.settings.resetHistoryDescription)
             .addButton((button) => {
@@ -5434,13 +6164,15 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
 }
 
 const DEFAULT_SETTINGS = {
-    rules: getDefaultSelectionRules()
+    rules: getDefaultSelectionRules(),
+    ...getDefaultSelectionOptions()
 };
 class QuickExpandSelectionPlugin extends obsidian.Plugin {
     constructor() {
         super(...arguments);
         this.settings = {
-            rules: getDefaultSelectionRules()
+            rules: getDefaultSelectionRules(),
+            ...getDefaultSelectionOptions()
         };
         this.historyByEditor = new WeakMap();
     }
@@ -5471,7 +6203,7 @@ class QuickExpandSelectionPlugin extends obsidian.Plugin {
         const saved = (await this.loadData());
         this.settings = {
             ...DEFAULT_SETTINGS,
-            ...saved,
+            ...normalizeSelectionOptions(saved),
             rules: normalizeSelectionRules(saved?.rules)
         };
     }
@@ -5482,17 +6214,24 @@ class QuickExpandSelectionPlugin extends obsidian.Plugin {
         this.historyByEditor = new WeakMap();
         new obsidian.Notice(getLocaleStrings().notices.expansionHistoryReset);
     }
+    getSelectionOptions() {
+        return {
+            structuredShrink: this.settings.structuredShrink,
+            headingTrailingBlankLines: this.settings.headingTrailingBlankLines,
+            customPairs: this.settings.customPairs
+        };
+    }
     createAdapter(editor) {
         return createEditorAdapter(editor);
     }
     expand(editor) {
         const adapter = this.createAdapter(editor);
-        const updated = expandWithHistory(this.historyByEditor.get(editor), adapter, this.settings.rules);
+        const updated = expandWithHistory(this.historyByEditor.get(editor), adapter, this.settings.rules, this.getSelectionOptions());
         this.historyByEditor.set(editor, updated);
     }
     shrink(editor) {
         const adapter = this.createAdapter(editor);
-        const updated = shrinkWithHistory(this.historyByEditor.get(editor), adapter);
+        const updated = shrinkWithHistory(this.historyByEditor.get(editor), adapter, this.settings.rules, this.getSelectionOptions());
         this.historyByEditor.set(editor, updated);
     }
 }

@@ -1,9 +1,14 @@
 import {
   createDocumentContext,
   expandSelection,
+  getDefaultSelectionOptions,
+  getDefaultSelectionRules,
   getDocumentBodyRange,
   getSelectionRange,
+  normalizeSelectionOptions,
+  shrinkSelection,
   type DocumentContext,
+  type SelectionOptions,
   type SelectionRules,
   type SelectionState
 } from "./selection";
@@ -92,7 +97,8 @@ export function ensureEditorHistory(
 export function expandWithHistory(
   existing: EditorHistory | undefined,
   adapter: EditorSelectionAdapter,
-  rules: SelectionRules
+  rules: SelectionRules,
+  options: Partial<SelectionOptions> = getDefaultSelectionOptions()
 ): EditorHistory {
   const text = adapter.getText();
   const current = adapter.getSelections();
@@ -108,7 +114,7 @@ export function expandWithHistory(
   history.context = context;
 
   const next = current.map((selection) => {
-    const nextRange = expandSelection(text, selection, rules, context);
+    const nextRange = expandSelection(text, selection, rules, context, options);
     return selection.anchor <= selection.head
       ? { anchor: nextRange.from, head: nextRange.to }
       : { anchor: nextRange.to, head: nextRange.from };
@@ -127,9 +133,40 @@ export function expandWithHistory(
   return history;
 }
 
+function shrinkWithoutHistory(
+  text: string,
+  current: SelectionState[],
+  history: EditorHistory,
+  rules: SelectionRules,
+  options: SelectionOptions
+): { next: SelectionState[]; context?: DocumentContext } {
+  if (!options.structuredShrink || !current.some((s) => Math.abs(s.head - s.anchor) > 1)) {
+    return { next: collapseSelections(current), context: history.context };
+  }
+
+  const context =
+    history.context && history.context.text === text
+      ? history.context
+      : createDocumentContext(text);
+
+  const next = current.map((selection) => {
+    const shrunk = shrinkSelection(text, selection, rules, context, options);
+    if (!shrunk) {
+      return { anchor: selection.head, head: selection.head };
+    }
+    return selection.anchor <= selection.head
+      ? { anchor: shrunk.from, head: shrunk.to }
+      : { anchor: shrunk.to, head: shrunk.from };
+  });
+
+  return { next, context };
+}
+
 export function shrinkWithHistory(
   existing: EditorHistory | undefined,
-  adapter: EditorSelectionAdapter
+  adapter: EditorSelectionAdapter,
+  rules: SelectionRules = getDefaultSelectionRules(),
+  inputOptions: Partial<SelectionOptions> = getDefaultSelectionOptions()
 ): EditorHistory {
   const text = adapter.getText();
   const current = adapter.getSelections();
@@ -137,14 +174,16 @@ export function shrinkWithHistory(
     return existing ?? { text, snapshots: [] };
   }
 
+  const options = normalizeSelectionOptions(inputOptions);
   const history = ensureEditorHistory(existing, text, current);
   if (history.snapshots.length <= 1) {
-    const collapsed = collapseSelections(current);
-    adapter.setSelections(collapsed);
+    const { next, context } = shrinkWithoutHistory(text, current, history, rules, options);
+    adapter.setSelections(next);
     const applied = adapter.getSelections();
-    return history.context
-      ? { text, snapshots: [applied.length > 0 ? applied : collapsed], context: history.context }
-      : { text, snapshots: [applied.length > 0 ? applied : collapsed] };
+    const recorded = applied.length > 0 ? applied : next;
+    return context
+      ? { text, snapshots: [recorded], context }
+      : { text, snapshots: [recorded] };
   }
 
   // Pop current snapshot and find the most recent distinct prior snapshot
@@ -160,12 +199,13 @@ export function shrinkWithHistory(
   }
 
   if (!target) {
-    const collapsed = collapseSelections(current);
-    adapter.setSelections(collapsed);
+    const { next, context } = shrinkWithoutHistory(text, current, history, rules, options);
+    adapter.setSelections(next);
     const applied = adapter.getSelections();
-    return history.context
-      ? { text, snapshots: [applied.length > 0 ? applied : collapsed], context: history.context }
-      : { text, snapshots: [applied.length > 0 ? applied : collapsed] };
+    const recorded = applied.length > 0 ? applied : next;
+    return context
+      ? { text, snapshots: [recorded], context }
+      : { text, snapshots: [recorded] };
   }
 
   adapter.setSelections(target);

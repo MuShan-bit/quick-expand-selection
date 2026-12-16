@@ -724,13 +724,24 @@ function findNextLuaCloseFromIndex(
   return result;
 }
 
-export function addCodePairRanges(
+export interface CodePairScanResult {
+  ranges: TextRange[];
+  bracketPairs: Array<{ openPos: number; closePos: number }>;
+  skippedSpans: TextRange[];
+  stringInnerScopes: TextRange[];
+}
+
+export function scanCodePairs(
   text: string,
   range: TextRange,
   scope: TextRange = { from: 0, to: text.length },
-  language = ""
-): TextRange[] {
+  language = "",
+  collectDetails = false
+): CodePairScanResult {
   const ranges: TextRange[] = [];
+  const bracketPairs: Array<{ openPos: number; closePos: number }> = [];
+  const skippedSpans: TextRange[] = [];
+  const stringInnerScopes: TextRange[] = [];
   const bracketStack: Array<{ opening: string; index: number }> = [];
   const codeClosingToOpening: Record<string, string> = { ")": "(", "]": "[", "}": "{" };
   const syntax = getCodeLanguageSyntax(language);
@@ -754,6 +765,12 @@ export function addCodePairRanges(
       }
       if (character === activeQuote && !isEscaped(text, index)) {
         pushPairWithInner(ranges, quoteStart, quoteStart + 1, index, index + 1, range);
+        if (collectDetails) {
+          skippedSpans.push({ from: quoteStart, to: index + 1 });
+          if (quoteStart + 1 < index) {
+            stringInnerScopes.push({ from: quoteStart + 1, to: index });
+          }
+        }
         activeQuote = null;
         quoteStart = -1;
       }
@@ -768,7 +785,11 @@ export function addCodePairRanges(
       text[index + 1] === "/" &&
       isSlashLineComment(text, index, scope.from, syntax)
     ) {
+      const commentStart = index;
       index = skipToLineEnd(text, index + 2, scope.to);
+      if (collectDetails) {
+        skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+      }
       continue;
     }
 
@@ -782,12 +803,14 @@ export function addCodePairRanges(
         if (nestedBlockCloseFallback !== null) {
           const cachedEnd = nestedBlockCloseFallback.get(index);
           if (cachedEnd !== undefined) {
+            if (collectDetails) skippedSpans.push({ from: index, to: cachedEnd });
             index = cachedEnd - 1;
             continue;
           }
         } else if (hasBlockCommentClose) {
           const result = findNestedBlockCommentEnd(text, index, scope.to, "/", "*", "*", "/");
           if (result.closedEnd !== -1) {
+            if (collectDetails) skippedSpans.push({ from: index, to: result.closedEnd });
             index = result.closedEnd - 1;
             continue;
           }
@@ -797,6 +820,7 @@ export function addCodePairRanges(
       } else if (hasBlockCommentClose) {
         const closeComment = text.indexOf("*/", index + 2);
         if (closeComment !== -1 && closeComment + 2 <= scope.to) {
+          if (collectDetails) skippedSpans.push({ from: index, to: closeComment + 2 });
           index = closeComment + 1;
           continue;
         }
@@ -813,6 +837,7 @@ export function addCodePairRanges(
       if (haskellCloseFallback !== null) {
         const cachedEnd = haskellCloseFallback.get(index);
         if (cachedEnd !== undefined) {
+          if (collectDetails) skippedSpans.push({ from: index, to: cachedEnd });
           index = cachedEnd - 1;
           continue;
         }
@@ -822,6 +847,7 @@ export function addCodePairRanges(
       } else if (hasHaskellCommentClose) {
         const result = findNestedBlockCommentEnd(text, index, scope.to, "{", "-", "-", "}");
         if (result.closedEnd !== -1) {
+          if (collectDetails) skippedSpans.push({ from: index, to: result.closedEnd });
           index = result.closedEnd - 1;
           continue;
         }
@@ -834,7 +860,11 @@ export function addCodePairRanges(
     }
 
     if (character === "#" && isHashLineComment(text, index, scope.from, scope.to, syntax)) {
+      const commentStart = index;
       index = skipToLineEnd(text, index + 1, scope.to);
+      if (collectDetails) {
+        skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+      }
       continue;
     }
 
@@ -863,12 +893,17 @@ export function addCodePairRanges(
             }
           }
           if (closePos !== -1 && closePos + closeLen <= scope.to) {
+            if (collectDetails) skippedSpans.push({ from: index, to: closePos + closeLen });
             index = closePos + closeLen - 1;
             continue;
           }
         }
       }
+      const commentStart = index;
       index = skipToLineEnd(text, index + 2, scope.to);
+      if (collectDetails) {
+        skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+      }
       continue;
     }
 
@@ -892,6 +927,12 @@ export function addCodePairRanges(
       );
       if (closeBacktick !== -1) {
         pushPairWithInner(ranges, index, index + 1, closeBacktick, closeBacktick + 1, range);
+        if (collectDetails) {
+          skippedSpans.push({ from: index, to: closeBacktick + 1 });
+          if (index + 1 < closeBacktick) {
+            stringInnerScopes.push({ from: index + 1, to: closeBacktick });
+          }
+        }
         index = closeBacktick;
       } else if (syntax.multilineBacktick) {
         hasMultilineBacktickClose = false;
@@ -915,11 +956,31 @@ export function addCodePairRanges(
     for (let stackIndex = bracketStack.length - 1; stackIndex >= 0; stackIndex -= 1) {
       if (bracketStack[stackIndex].opening !== opening) continue;
       const openIndex = bracketStack[stackIndex].index;
-      pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+      if (collectDetails) {
+        if (openIndex <= range.from && index + 1 >= range.to) {
+          bracketPairs.push({ openPos: openIndex, closePos: index });
+        }
+      } else {
+        pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+      }
       bracketStack.splice(stackIndex, 1);
       break;
     }
   }
 
-  return sortRangesInnermostFirst(ranges);
+  return {
+    ranges: collectDetails ? ranges : sortRangesInnermostFirst(ranges),
+    bracketPairs,
+    skippedSpans,
+    stringInnerScopes
+  };
+}
+
+export function addCodePairRanges(
+  text: string,
+  range: TextRange,
+  scope: TextRange = { from: 0, to: text.length },
+  language = ""
+): TextRange[] {
+  return scanCodePairs(text, range, scope, language, false).ranges;
 }

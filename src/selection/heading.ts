@@ -1,6 +1,7 @@
-import type { DocumentContext, HeadingContext } from "./types";
+import type { DocumentContext, HeadingContext, LineInfo } from "./types";
 import { isLineInsideFence } from "./code";
 import { isLineInsideFrontmatter } from "./document";
+import { isBlankLine } from "./utils";
 
 export const ATX_HEADING_LINE = /^\s{0,3}(#{1,6})(?:\s+|$)/u;
 
@@ -12,11 +13,24 @@ export function headingLevelAt(context: DocumentContext, index: number): number 
   return match ? match[1].length : null;
 }
 
+function getTrimmedSectionEndOffset(
+  lines: readonly LineInfo[],
+  startLine: number,
+  endLine: number
+): number {
+  let lastNonBlank = endLine;
+  while (lastNonBlank > startLine && isBlankLine(lines[lastNonBlank].text)) {
+    lastNonBlank -= 1;
+  }
+  return lines[lastNonBlank].end;
+}
+
 function parseDocumentHeadings(context: DocumentContext): HeadingContext[] {
   const { lines, fences, frontmatter } = context;
   const headings: HeadingContext[] = [];
   const stack: number[] = [];
-  const lastLineEnd = lines.length > 0 ? lines[lines.length - 1].end : 0;
+  const lastLineIndex = Math.max(0, lines.length - 1);
+  const lastLineEnd = lines.length > 0 ? lines[lastLineIndex].end : 0;
   let fenceCursor = 0;
 
   for (let index = 0; index < lines.length; index += 1) {
@@ -31,12 +45,18 @@ function parseDocumentHeadings(context: DocumentContext): HeadingContext[] {
     if (!match) continue;
 
     const level = match[1].length;
-    const prevLineEnd = index > 0 ? lines[index - 1].end : line.start;
+    const prevLineIndex = Math.max(0, index - 1);
+    const prevLineEnd = index > 0 ? lines[prevLineIndex].end : line.start;
     while (stack.length > 0 && headings[stack[stack.length - 1]].level >= level) {
       const closedIndex = stack.pop()!;
-      headings[closedIndex].range = {
-        from: headings[closedIndex].range.from,
+      const closedHeading = headings[closedIndex];
+      closedHeading.range = {
+        from: closedHeading.range.from,
         to: prevLineEnd
+      };
+      closedHeading.trimmedRange = {
+        from: closedHeading.range.from,
+        to: getTrimmedSectionEndOffset(lines, closedHeading.line, prevLineIndex)
       };
     }
 
@@ -46,6 +66,10 @@ function parseDocumentHeadings(context: DocumentContext): HeadingContext[] {
       line: index,
       level,
       range: { from: line.start, to: lastLineEnd },
+      trimmedRange: {
+        from: line.start,
+        to: lines.length > 0 ? getTrimmedSectionEndOffset(lines, index, lastLineIndex) : 0
+      },
       parentIndex
     });
     stack.push(headingIndex);

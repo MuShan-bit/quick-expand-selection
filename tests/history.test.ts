@@ -283,3 +283,40 @@ test("supports multi-cursor expand and shrink with subword and sentence rules en
   history = shrinkWithHistory(history, editor);
   assert.deepEqual(selectedTexts(editor), ["User", "expand"]);
 });
+
+test("shrinkWithHistory uses structured shrink fallback when enabled and preserves direction across multi-cursor", () => {
+  const text = "See **bold** and (foo bar) today";
+  const boldStart = text.indexOf("**bold**");
+  const boldEnd = boldStart + "**bold**".length;
+  const parenStart = text.indexOf("(foo bar)");
+  const parenEnd = parenStart + "(foo bar)".length;
+
+  // Forward first cursor, backward second cursor, NO expansion history
+  const editor = createMockEditor(text, [
+    { anchor: boldStart, head: boldEnd },
+    { anchor: parenEnd, head: parenStart }
+  ]);
+
+  const opts = { structuredShrink: true };
+  let history = shrinkWithHistory(undefined, editor, allRules, opts);
+  assert.deepEqual(selectedTexts(editor), ["bold", "foo bar"]);
+  // Direction preserved: first forward, second backward
+  assert.ok(editor.current[0].anchor < editor.current[0].head);
+  assert.ok(editor.current[1].anchor > editor.current[1].head);
+
+  // Next shrink collapses "bold" to its head and peels "foo bar" -> "foo"
+  history = shrinkWithHistory(history, editor, allRules, opts);
+  assert.deepEqual(selectedTexts(editor), ["", "foo"]);
+  assert.equal(editor.current[0].anchor, editor.current[0].head);
+  assert.ok(editor.current[1].anchor > editor.current[1].head);
+
+  // Final shrink collapses second cursor to its head too
+  history = shrinkWithHistory(history, editor, allRules, opts);
+  assert.deepEqual(selectedTexts(editor), ["", ""]);
+  assert.equal(editor.current[1].anchor, editor.current[1].head);
+
+  // Default (structuredShrink: false) still collapses immediately to head
+  const defaultEditor = createMockEditor(text, [{ anchor: boldStart, head: boldEnd }]);
+  shrinkWithHistory(undefined, defaultEditor, allRules);
+  assert.deepEqual(defaultEditor.current, [{ anchor: boldEnd, head: boldEnd }]);
+});

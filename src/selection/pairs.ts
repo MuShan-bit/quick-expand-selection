@@ -1,4 +1,5 @@
 import type {
+  CustomPairDelimiter,
   DocumentContext,
   FenceContext,
   FrontmatterContext,
@@ -1208,6 +1209,191 @@ function getOverlappingSpans<T extends TextRange>(
   return overlapping;
 }
 
+function isSingleRepeatedChar(token: string): boolean {
+  if (token.length === 0) return false;
+  const ch = token[0];
+  for (let i = 1; i < token.length; i += 1) {
+    if (token[i] !== ch) return false;
+  }
+  return true;
+}
+
+function overlapsSortedSpans(
+  pos: number,
+  end: number,
+  spans: readonly TextRange[],
+  startIndex: number
+): boolean {
+  for (let i = startIndex; i < spans.length; i += 1) {
+    const span = spans[i];
+    if (span.from >= end) return false;
+    if (span.to > pos) return true;
+  }
+  return false;
+}
+
+function countUnescapedRun(
+  text: string,
+  pos: number,
+  limit: number,
+  ch: string,
+  skippedSpans: readonly TextRange[],
+  spanIndex: number
+): number {
+  let count = 0;
+  while (
+    pos + count < limit &&
+    text[pos + count] === ch &&
+    !isEscaped(text, pos + count) &&
+    !overlapsSortedSpans(pos + count, pos + count + 1, skippedSpans, spanIndex)
+  ) {
+    count += 1;
+  }
+  return count;
+}
+
+export function addCustomPairRanges(
+  text: string,
+  scope: TextRange,
+  range: TextRange,
+  customPairs: readonly CustomPairDelimiter[],
+  skippedSpans: readonly TextRange[] = [],
+  claimedDelimiterSpansOut?: TextRange[]
+): TextRange[] {
+  if (customPairs.length === 0 || scope.from >= scope.to) return [];
+  const ranges: TextRange[] = [];
+  let effectiveSkipped: TextRange[] =
+    skippedSpans.length > 0 ? mergeSortedRanges(skippedSpans) : [];
+
+  for (const { open, close } of customPairs) {
+    const openLen = open.length;
+    const closeLen = close.length;
+    if (openLen === 0 || closeLen === 0) continue;
+
+    const newlyClaimed: TextRange[] = [];
+
+    if (open === close) {
+      const uniform = isSingleRepeatedChar(open);
+      const ch = open[0];
+      let openPos = -1;
+      let spanIndex = 0;
+
+      for (let pos = scope.from; pos + openLen <= scope.to; pos += 1) {
+        while (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].to <= pos) {
+          spanIndex += 1;
+        }
+        if (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].from <= pos) {
+          pos = effectiveSkipped[spanIndex].to - 1;
+          spanIndex += 1;
+          continue;
+        }
+        if (!text.startsWith(open, pos) || isEscaped(text, pos)) continue;
+        if (overlapsSortedSpans(pos, pos + openLen, effectiveSkipped, spanIndex)) continue;
+        if (uniform) {
+          if (pos > scope.from && text[pos - 1] === ch && !isEscaped(text, pos - 1)) continue;
+          if (pos + openLen < scope.to && text[pos + openLen] === ch) continue;
+        }
+        if (openPos === -1) {
+          openPos = pos;
+          pos += openLen - 1;
+        } else {
+          pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + openLen, range);
+          newlyClaimed.push({ from: openPos, to: openPos + openLen });
+          newlyClaimed.push({ from: pos, to: pos + openLen });
+          openPos = -1;
+          pos += openLen - 1;
+        }
+      }
+    } else {
+      const openUniform = openLen >= 2 && isSingleRepeatedChar(open);
+      const closeBeforeOpen = closeLen > openLen && close.startsWith(open);
+      const stack: number[] = [];
+      let spanIndex = 0;
+      let cachedRunEnd = -1;
+
+      const tryMatchOpen = (pos: number): boolean => {
+        if (pos + openLen > scope.to || !text.startsWith(open, pos)) return false;
+        if (overlapsSortedSpans(pos, pos + openLen, effectiveSkipped, spanIndex)) return false;
+        if (openUniform) {
+          // For uniform multi-char openers like `{{` in `{{{foo}}}`, leave extra remainder
+          // chars (e.g. outer `{`) for shorter/built-in pairs so inner `{{foo}}` stays balanced.
+          // Cache the contiguous run end so long opener runs stay strictly O(N).
+          if (pos >= cachedRunEnd) {
+            cachedRunEnd =
+              pos + countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
+          }
+          if ((cachedRunEnd - pos) % openLen !== 0) return false;
+        }
+        stack.push(pos);
+        return true;
+      };
+
+      const tryMatchClose = (pos: number): boolean => {
+        if (stack.length === 0 || pos + closeLen > scope.to || !text.startsWith(close, pos)) {
+          return false;
+        }
+        if (overlapsSortedSpans(pos, pos + closeLen, effectiveSkipped, spanIndex)) return false;
+        const openPos = stack.pop()!;
+        pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
+        // Preserve built-in Markdown link `[text](url)`, wikilink `[[...]]`, and embed `![[...]]`
+        // detection if user explicitly duplicates `(`, `[`, or `[[` in customPairs.
+        const isBuiltInLinkBracket =
+          (open === "(" && close === ")") ||
+          (open === "[" && close === "]") ||
+          (open === "[[" &&
+            close === "]]" &&
+            openPos > scope.from &&
+            text[openPos - 1] === "!" &&
+            !isEscaped(text, openPos - 1));
+        if (!isBuiltInLinkBracket) {
+          newlyClaimed.push({ from: openPos, to: openPos + openLen });
+          newlyClaimed.push({ from: pos, to: pos + closeLen });
+        }
+        return true;
+      };
+
+      for (let pos = scope.from; pos < scope.to; pos += 1) {
+        while (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].to <= pos) {
+          spanIndex += 1;
+        }
+        if (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].from <= pos) {
+          pos = effectiveSkipped[spanIndex].to - 1;
+          spanIndex += 1;
+          continue;
+        }
+        if (isEscaped(text, pos)) continue;
+
+        if (closeBeforeOpen) {
+          if (tryMatchClose(pos)) {
+            pos += closeLen - 1;
+            continue;
+          }
+          if (tryMatchOpen(pos)) {
+            pos += openLen - 1;
+          }
+        } else {
+          if (tryMatchOpen(pos)) {
+            pos += openLen - 1;
+            continue;
+          }
+          if (tryMatchClose(pos)) {
+            pos += closeLen - 1;
+          }
+        }
+      }
+    }
+
+    if (newlyClaimed.length > 0) {
+      if (claimedDelimiterSpansOut) {
+        claimedDelimiterSpansOut.push(...newlyClaimed);
+      }
+      effectiveSkipped = mergeSortedRanges([...effectiveSkipped, ...newlyClaimed]);
+    }
+  }
+
+  return ranges;
+}
+
 export function addSurroundingPairRanges(
   text: string,
   range: TextRange,
@@ -1216,10 +1402,21 @@ export function addSurroundingPairRanges(
   skipListMarker = true,
   includeInlineCode = true,
   documentInlineCodeSpans?: readonly InlineCodeSpan[],
-  documentObsidianComments?: readonly ObsidianCommentRange[]
+  documentObsidianComments?: readonly ObsidianCommentRange[],
+  customPairs?: readonly CustomPairDelimiter[]
 ): TextRange[] {
   if (!includeMarkdownDelimiters) {
-    return sortRangesInnermostFirst(addAsymmetricPairRanges(text, scope, range, [], false));
+    const claimedCustom: TextRange[] = [];
+    const customRanges =
+      customPairs && customPairs.length > 0
+        ? addCustomPairRanges(text, scope, range, customPairs, [], claimedCustom)
+        : [];
+    const asymSkipped = claimedCustom.length > 0 ? mergeSortedRanges(claimedCustom) : [];
+    const base = addAsymmetricPairRanges(text, scope, range, asymSkipped, false);
+    if (customRanges.length > 0) {
+      base.push(...customRanges);
+    }
+    return sortRangesInnermostFirst(base);
   }
 
   const inlineCodeSpans = includeInlineCode
@@ -1247,18 +1444,38 @@ export function addSurroundingPairRanges(
       ? mergeSortedRanges([...inlineCodeSpans, ...overlappingComments])
       : inlineCodeSpans;
 
+  const claimedCustomDelimiters: TextRange[] = [];
+  const customRanges =
+    customPairs && customPairs.length > 0
+      ? addCustomPairRanges(
+          text,
+          scope,
+          range,
+          customPairs,
+          outerSkippedSpans,
+          claimedCustomDelimiters
+        )
+      : [];
+  const builtInSkippedSpans =
+    claimedCustomDelimiters.length > 0
+      ? mergeSortedRanges([...outerSkippedSpans, ...claimedCustomDelimiters])
+      : outerSkippedSpans;
+
   const tagExcludedSpans: TextRange[] = [];
   const ranges = addAsymmetricPairRanges(
     text,
     scope,
     range,
-    outerSkippedSpans,
+    builtInSkippedSpans,
     includeInlineCode,
     includeInlineCode ? tagExcludedSpans : undefined
   );
   ranges.push(
-    ...addInlineMarkdownDelimiterRanges(text, scope, range, outerSkippedSpans, skipListMarker)
+    ...addInlineMarkdownDelimiterRanges(text, scope, range, builtInSkippedSpans, skipListMarker)
   );
+  if (customRanges.length > 0) {
+    ranges.push(...customRanges);
+  }
 
   if (includeInlineCode) {
     const allTagSkipped =
@@ -1297,7 +1514,8 @@ export function addSurroundingPairRanges(
             false,
             true,
             documentInlineCodeSpans,
-            []
+            [],
+            customPairs
           )
         );
       }
@@ -1317,7 +1535,19 @@ export function addSurroundingPairRanges(
       to: containingInlineCode.contentTo
     };
     if (contentScope.from < contentScope.to) {
-      ranges.push(...addSurroundingPairRanges(text, range, true, contentScope, false, false));
+      ranges.push(
+        ...addSurroundingPairRanges(
+          text,
+          range,
+          true,
+          contentScope,
+          false,
+          false,
+          undefined,
+          undefined,
+          customPairs
+        )
+      );
     }
   }
 
