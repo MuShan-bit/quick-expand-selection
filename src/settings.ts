@@ -72,10 +72,11 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
             desc: strings.settings.customPairsDescription,
             aliases: strings.settings.aliases,
             control: {
-              type: "text" as const,
+              type: "textarea" as const,
               key: "customPairs",
               defaultValue: optionDefaults.customPairs,
-              placeholder: strings.settings.customPairsPlaceholder
+              placeholder: strings.settings.customPairsPlaceholder,
+              rows: 2
             }
           },
           {
@@ -199,8 +200,8 @@ export class QuickExpandSelectionSettingTab extends PluginSettingTab {
     new Setting(containerEl)
       .setName(strings.settings.customPairs)
       .setDesc(strings.settings.customPairsDescription)
-      .addText((text) => {
-        text
+      .addTextArea((textarea) => {
+        textarea
           .setPlaceholder(strings.settings.customPairsPlaceholder)
           .setValue(this.plugin.settings.customPairs ?? optionDefaults.customPairs)
           .onChange(async (value) => {

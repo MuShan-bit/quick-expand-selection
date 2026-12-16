@@ -915,8 +915,11 @@ function findNextLuaCloseFromIndex(closeIndex, eqCount, minPos) {
     }
     return result;
 }
-function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, language = "") {
+function scanCodePairs(text, range, scope = { from: 0, to: text.length }, language = "", collectDetails = false) {
     const ranges = [];
+    const bracketPairs = [];
+    const skippedSpans = [];
+    const stringInnerScopes = [];
     const bracketStack = [];
     const codeClosingToOpening = { ")": "(", "]": "[", "}": "{" };
     const syntax = getCodeLanguageSyntax(language);
@@ -938,6 +941,12 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             }
             if (character === activeQuote && !isEscaped(text, index)) {
                 pushPairWithInner(ranges, quoteStart, quoteStart + 1, index, index + 1, range);
+                if (collectDetails) {
+                    skippedSpans.push({ from: quoteStart, to: index + 1 });
+                    if (quoteStart + 1 < index) {
+                        stringInnerScopes.push({ from: quoteStart + 1, to: index });
+                    }
+                }
                 activeQuote = null;
                 quoteStart = -1;
             }
@@ -949,7 +958,11 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             index + 1 < scope.to &&
             text[index + 1] === "/" &&
             isSlashLineComment(text, index, scope.from, syntax)) {
+            const commentStart = index;
             index = skipToLineEnd(text, index + 2, scope.to);
+            if (collectDetails) {
+                skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+            }
             continue;
         }
         if (syntax.blockComment &&
@@ -960,6 +973,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
                 if (nestedBlockCloseFallback !== null) {
                     const cachedEnd = nestedBlockCloseFallback.get(index);
                     if (cachedEnd !== undefined) {
+                        if (collectDetails)
+                            skippedSpans.push({ from: index, to: cachedEnd });
                         index = cachedEnd - 1;
                         continue;
                     }
@@ -967,6 +982,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
                 else if (hasBlockCommentClose) {
                     const result = findNestedBlockCommentEnd(text, index, scope.to, "/", "*", "*", "/");
                     if (result.closedEnd !== -1) {
+                        if (collectDetails)
+                            skippedSpans.push({ from: index, to: result.closedEnd });
                         index = result.closedEnd - 1;
                         continue;
                     }
@@ -977,6 +994,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             else if (hasBlockCommentClose) {
                 const closeComment = text.indexOf("*/", index + 2);
                 if (closeComment !== -1 && closeComment + 2 <= scope.to) {
+                    if (collectDetails)
+                        skippedSpans.push({ from: index, to: closeComment + 2 });
                     index = closeComment + 1;
                     continue;
                 }
@@ -990,6 +1009,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             if (haskellCloseFallback !== null) {
                 const cachedEnd = haskellCloseFallback.get(index);
                 if (cachedEnd !== undefined) {
+                    if (collectDetails)
+                        skippedSpans.push({ from: index, to: cachedEnd });
                     index = cachedEnd - 1;
                     continue;
                 }
@@ -1000,6 +1021,8 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             else if (hasHaskellCommentClose) {
                 const result = findNestedBlockCommentEnd(text, index, scope.to, "{", "-", "-", "}");
                 if (result.closedEnd !== -1) {
+                    if (collectDetails)
+                        skippedSpans.push({ from: index, to: result.closedEnd });
                     index = result.closedEnd - 1;
                     continue;
                 }
@@ -1011,7 +1034,11 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             }
         }
         if (character === "#" && isHashLineComment(text, index, scope.from, scope.to, syntax)) {
+            const commentStart = index;
             index = skipToLineEnd(text, index + 1, scope.to);
+            if (collectDetails) {
+                skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+            }
             continue;
         }
         if (syntax.dashLineComment && character === "-" && index + 1 < scope.to && text[index + 1] === "-") {
@@ -1041,12 +1068,18 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
                         }
                     }
                     if (closePos !== -1 && closePos + closeLen <= scope.to) {
+                        if (collectDetails)
+                            skippedSpans.push({ from: index, to: closePos + closeLen });
                         index = closePos + closeLen - 1;
                         continue;
                     }
                 }
             }
+            const commentStart = index;
             index = skipToLineEnd(text, index + 2, scope.to);
+            if (collectDetails) {
+                skippedSpans.push({ from: commentStart, to: Math.min(scope.to, index + 1) });
+            }
             continue;
         }
         if (character === "`" && index + 2 < scope.to && text[index + 1] === "`" && text[index + 2] === "`") {
@@ -1064,6 +1097,12 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             const closeBacktick = findClosingBacktick(text, index + 1, searchLimit, syntax.allowBacktickEscape);
             if (closeBacktick !== -1) {
                 pushPairWithInner(ranges, index, index + 1, closeBacktick, closeBacktick + 1, range);
+                if (collectDetails) {
+                    skippedSpans.push({ from: index, to: closeBacktick + 1 });
+                    if (index + 1 < closeBacktick) {
+                        stringInnerScopes.push({ from: index + 1, to: closeBacktick });
+                    }
+                }
                 index = closeBacktick;
             }
             else if (syntax.multilineBacktick) {
@@ -1087,12 +1126,25 @@ function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, la
             if (bracketStack[stackIndex].opening !== opening)
                 continue;
             const openIndex = bracketStack[stackIndex].index;
-            pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+            if (collectDetails) {
+                bracketPairs.push({ openPos: openIndex, closePos: index });
+            }
+            else {
+                pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
+            }
             bracketStack.splice(stackIndex, 1);
             break;
         }
     }
-    return sortRangesInnermostFirst(ranges);
+    return {
+        ranges: collectDetails ? ranges : sortRangesInnermostFirst(ranges),
+        bracketPairs,
+        skippedSpans,
+        stringInnerScopes
+    };
+}
+function addCodePairRanges(text, range, scope = { from: 0, to: text.length }, language = "") {
+    return scanCodePairs(text, range, scope, language, false).ranges;
 }
 
 const FRONTMATTER_OPEN = /^---\s*$/u;
@@ -3347,23 +3399,11 @@ const ASYMMETRIC_CLOSING_TO_OPENING = {
     "”": "“",
     "’": "‘"
 };
-function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeMarkdownLinks = false, tagExcludedSpans, customPairs) {
+function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeMarkdownLinks = false, tagExcludedSpans) {
     const ranges = [];
     const stack = [];
     // Maps offset immediately after `]` to the matching `[` openIndex for Markdown links/images
     const bracketOpenByAfterClose = new Map();
-    const doubledCustomOpenings = new Set();
-    if (customPairs) {
-        for (const pair of customPairs) {
-            if (pair.open.length === 2 &&
-                pair.close.length === 2 &&
-                pair.open[0] === pair.open[1] &&
-                pair.close[0] === pair.close[1] &&
-                ASYMMETRIC_CLOSING_TO_OPENING[pair.close[0]] === pair.open[0]) {
-                doubledCustomOpenings.add(pair.open[0]);
-            }
-        }
-    }
     let spanIndex = 0;
     for (let index = scope.from; index < scope.to; index += 1) {
         while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= index) {
@@ -3427,28 +3467,6 @@ function addAsymmetricPairRanges(text, scope, range, skippedSpans = [], includeM
                         ranges.push(embedOuter);
                 }
                 break;
-            }
-            // Skip half-delimiter matches when a doubled custom pair (e.g. `{{...}}`) covers both chars
-            if (doubledCustomOpenings.has(opening)) {
-                const isInnerOfDoubled = openIndex > scope.from &&
-                    index + 1 < scope.to &&
-                    text[openIndex - 1] === opening &&
-                    text[index + 1] === character;
-                if (isInnerOfDoubled) {
-                    if (openIndex + 1 < index) {
-                        const inner = { from: openIndex + 1, to: index };
-                        if (rangeContains(inner, range))
-                            ranges.push(inner);
-                    }
-                    break;
-                }
-                const isOuterOfDoubled = openIndex + 1 < index &&
-                    text[openIndex + 1] === opening &&
-                    text[index - 1] === character;
-                if (isOuterOfDoubled) {
-                    pushPairWithInner(ranges, openIndex, openIndex + 2, index - 1, index + 1, range);
-                    break;
-                }
             }
             pushPairWithInner(ranges, openIndex, openIndex + 1, index, index + 1, range);
             if (includeMarkdownLinks) {
@@ -3800,33 +3818,57 @@ function isSingleRepeatedChar(token) {
     }
     return true;
 }
-function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = []) {
+function overlapsSortedSpans(pos, end, spans, startIndex) {
+    for (let i = startIndex; i < spans.length; i += 1) {
+        const span = spans[i];
+        if (span.from >= end)
+            return false;
+        if (span.to > pos)
+            return true;
+    }
+    return false;
+}
+function countUnescapedRun(text, pos, limit, ch, skippedSpans, spanIndex) {
+    let count = 0;
+    while (pos + count < limit &&
+        text[pos + count] === ch &&
+        !isEscaped(text, pos + count) &&
+        !overlapsSortedSpans(pos + count, pos + count + 1, skippedSpans, spanIndex)) {
+        count += 1;
+    }
+    return count;
+}
+function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = [], claimedDelimiterSpansOut) {
     if (customPairs.length === 0 || scope.from >= scope.to)
         return [];
     const ranges = [];
+    let effectiveSkipped = skippedSpans.length > 0 ? mergeSortedRanges(skippedSpans) : [];
     for (const { open, close } of customPairs) {
         const openLen = open.length;
         const closeLen = close.length;
         if (openLen === 0 || closeLen === 0)
             continue;
+        const newlyClaimed = [];
         if (open === close) {
             const uniform = isSingleRepeatedChar(open);
             const ch = open[0];
             let openPos = -1;
             let spanIndex = 0;
             for (let pos = scope.from; pos + openLen <= scope.to; pos += 1) {
-                while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= pos) {
+                while (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].to <= pos) {
                     spanIndex += 1;
                 }
-                if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= pos) {
-                    pos = skippedSpans[spanIndex].to - 1;
+                if (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].from <= pos) {
+                    pos = effectiveSkipped[spanIndex].to - 1;
                     spanIndex += 1;
                     continue;
                 }
                 if (!text.startsWith(open, pos) || isEscaped(text, pos))
                     continue;
+                if (overlapsSortedSpans(pos, pos + openLen, effectiveSkipped, spanIndex))
+                    continue;
                 if (uniform) {
-                    if (pos > scope.from && text[pos - 1] === ch)
+                    if (pos > scope.from && text[pos - 1] === ch && !isEscaped(text, pos - 1))
                         continue;
                     if (pos + openLen < scope.to && text[pos + openLen] === ch)
                         continue;
@@ -3837,45 +3879,103 @@ function addCustomPairRanges(text, scope, range, customPairs, skippedSpans = [])
                 }
                 else {
                     pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + openLen, range);
+                    newlyClaimed.push({ from: openPos, to: openPos + openLen });
+                    newlyClaimed.push({ from: pos, to: pos + openLen });
                     openPos = -1;
                     pos += openLen - 1;
                 }
             }
         }
         else {
+            const openUniform = openLen >= 2 && isSingleRepeatedChar(open);
+            const closeBeforeOpen = closeLen > openLen && close.startsWith(open);
             const stack = [];
             let spanIndex = 0;
+            const tryMatchOpen = (pos) => {
+                if (pos + openLen > scope.to || !text.startsWith(open, pos))
+                    return false;
+                if (overlapsSortedSpans(pos, pos + openLen, effectiveSkipped, spanIndex))
+                    return false;
+                if (openUniform) {
+                    // For uniform multi-char openers like `{{` in `{{{foo}}}`, leave extra remainder
+                    // chars (e.g. outer `{`) for shorter/built-in pairs so inner `{{foo}}` stays balanced.
+                    const runLen = countUnescapedRun(text, pos, scope.to, open[0], effectiveSkipped, spanIndex);
+                    if (runLen % openLen !== 0)
+                        return false;
+                }
+                stack.push(pos);
+                return true;
+            };
+            const tryMatchClose = (pos) => {
+                if (stack.length === 0 || pos + closeLen > scope.to || !text.startsWith(close, pos)) {
+                    return false;
+                }
+                if (overlapsSortedSpans(pos, pos + closeLen, effectiveSkipped, spanIndex))
+                    return false;
+                const openPos = stack.pop();
+                pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
+                // Preserve built-in Obsidian embed `![[...]]` detection if user explicitly duplicates `[[...]]`
+                const isObsidianEmbedBracket = open === "[[" &&
+                    close === "]]" &&
+                    openPos > scope.from &&
+                    text[openPos - 1] === "!" &&
+                    !isEscaped(text, openPos - 1);
+                if (!isObsidianEmbedBracket) {
+                    newlyClaimed.push({ from: openPos, to: openPos + openLen });
+                    newlyClaimed.push({ from: pos, to: pos + closeLen });
+                }
+                return true;
+            };
             for (let pos = scope.from; pos < scope.to; pos += 1) {
-                while (spanIndex < skippedSpans.length && skippedSpans[spanIndex].to <= pos) {
+                while (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].to <= pos) {
                     spanIndex += 1;
                 }
-                if (spanIndex < skippedSpans.length && skippedSpans[spanIndex].from <= pos) {
-                    pos = skippedSpans[spanIndex].to - 1;
+                if (spanIndex < effectiveSkipped.length && effectiveSkipped[spanIndex].from <= pos) {
+                    pos = effectiveSkipped[spanIndex].to - 1;
                     spanIndex += 1;
                     continue;
                 }
                 if (isEscaped(text, pos))
                     continue;
-                if (pos + openLen <= scope.to && text.startsWith(open, pos)) {
-                    stack.push(pos);
-                    pos += openLen - 1;
-                    continue;
+                if (closeBeforeOpen) {
+                    if (tryMatchClose(pos)) {
+                        pos += closeLen - 1;
+                        continue;
+                    }
+                    if (tryMatchOpen(pos)) {
+                        pos += openLen - 1;
+                    }
                 }
-                if (stack.length > 0 && pos + closeLen <= scope.to && text.startsWith(close, pos)) {
-                    const openPos = stack.pop();
-                    pushPairWithInner(ranges, openPos, openPos + openLen, pos, pos + closeLen, range);
-                    pos += closeLen - 1;
+                else {
+                    if (tryMatchOpen(pos)) {
+                        pos += openLen - 1;
+                        continue;
+                    }
+                    if (tryMatchClose(pos)) {
+                        pos += closeLen - 1;
+                    }
                 }
             }
+        }
+        if (newlyClaimed.length > 0) {
+            if (claimedDelimiterSpansOut) {
+                claimedDelimiterSpansOut.push(...newlyClaimed);
+            }
+            effectiveSkipped = mergeSortedRanges([...effectiveSkipped, ...newlyClaimed]);
         }
     }
     return ranges;
 }
 function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true, scope = { from: 0, to: text.length }, skipListMarker = true, includeInlineCode = true, documentInlineCodeSpans, documentObsidianComments, customPairs) {
     if (!includeMarkdownDelimiters) {
-        const base = addAsymmetricPairRanges(text, scope, range, [], false, undefined, customPairs);
-        if (customPairs && customPairs.length > 0) {
-            base.push(...addCustomPairRanges(text, scope, range, customPairs, []));
+        const claimedCustom = [];
+        const customRanges = customPairs && customPairs.length > 0
+            ? addCustomPairRanges(text, scope, range, customPairs, [], claimedCustom)
+            : [];
+        const asymSkipped = claimedCustom.length > 0 ? mergeSortedRanges(claimedCustom) : [];
+        const base = addAsymmetricPairRanges(text, scope, range, asymSkipped, false);
+        if (customRanges.length > 0) {
+            base.push(...customRanges);
         }
         return sortRangesInnermostFirst(base);
     }
@@ -3895,11 +3995,18 @@ function addSurroundingPairRanges(text, range, includeMarkdownDelimiters = true,
     const outerSkippedSpans = overlappingComments.length > 0
         ? mergeSortedRanges([...inlineCodeSpans, ...overlappingComments])
         : inlineCodeSpans;
+    const claimedCustomDelimiters = [];
+    const customRanges = customPairs && customPairs.length > 0
+        ? addCustomPairRanges(text, scope, range, customPairs, outerSkippedSpans, claimedCustomDelimiters)
+        : [];
+    const builtInSkippedSpans = claimedCustomDelimiters.length > 0
+        ? mergeSortedRanges([...outerSkippedSpans, ...claimedCustomDelimiters])
+        : outerSkippedSpans;
     const tagExcludedSpans = [];
-    const ranges = addAsymmetricPairRanges(text, scope, range, outerSkippedSpans, includeInlineCode, includeInlineCode ? tagExcludedSpans : undefined, customPairs);
-    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, outerSkippedSpans, skipListMarker));
-    if (customPairs && customPairs.length > 0) {
-        ranges.push(...addCustomPairRanges(text, scope, range, customPairs, outerSkippedSpans));
+    const ranges = addAsymmetricPairRanges(text, scope, range, builtInSkippedSpans, includeInlineCode, includeInlineCode ? tagExcludedSpans : undefined);
+    ranges.push(...addInlineMarkdownDelimiterRanges(text, scope, range, builtInSkippedSpans, skipListMarker));
+    if (customRanges.length > 0) {
+        ranges.push(...customRanges);
     }
     if (includeInlineCode) {
         const allTagSkipped = tagExcludedSpans.length > 0
@@ -4881,10 +4988,26 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
                 candidates.push(wordRun);
             }
         }
-        const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
+        let codePairs;
         if (customPairs.length > 0) {
-            codePairs.push(...addCustomPairRanges(text, codeScope, current, customPairs));
+            const scan = scanCodePairs(text, current, codeScope, fenceContext.language, true);
+            const claimedCustomSpans = [];
+            const customCodeRanges = addCustomPairRanges(text, codeScope, current, customPairs, scan.skippedSpans, claimedCustomSpans);
+            const containingStringInner = scan.stringInnerScopes.find((inner) => rangeContains(inner, current));
+            if (containingStringInner) {
+                customCodeRanges.push(...addCustomPairRanges(text, containingStringInner, current, customPairs));
+            }
+            const isOffsetClaimed = (offset) => claimedCustomSpans.some((span) => offset >= span.from && offset < span.to);
+            codePairs = [...scan.ranges, ...customCodeRanges];
+            for (const bp of scan.bracketPairs) {
+                if (!isOffsetClaimed(bp.openPos) && !isOffsetClaimed(bp.closePos)) {
+                    pushPairWithInner(codePairs, bp.openPos, bp.openPos + 1, bp.closePos, bp.closePos + 1, current);
+                }
+            }
             sortRangesInnermostFirst(codePairs);
+        }
+        else {
+            codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
         }
         const codeLine = getCodeLineRange(text, current);
         const inlinePairs = codeLine
@@ -5024,7 +5147,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             if (rules.pairs && current.from !== current.to) {
                 const containingSpan = getDocumentInlineCodeSpans(context).find((span) => rangeContains(span, current));
                 if (containingSpan) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan]));
+                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan], undefined, customPairs));
                 }
             }
             if (rules.line) {
@@ -5114,7 +5237,7 @@ function expandSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             if (rules.pairs && current.from !== current.to) {
                 const containingSpan = getDocumentInlineCodeSpans(context).find((span) => rangeContains(span, current));
                 if (containingSpan) {
-                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan]));
+                    candidates.push(...addSurroundingPairRanges(text, current, true, containingSpan, false, true, [containingSpan], undefined, customPairs));
                 }
             }
             if (rules.line) {
@@ -5268,13 +5391,13 @@ function collectSeedOffsets(text, range) {
             seeds.push(safe);
         }
     };
-    // 1. First word character inside range (skips leading syntax markers like **, [[, -, >, |, {{)
+    // 1. First non-underscore word character inside range (skips leading syntax markers like **, __, [[, -, >, |, {{)
     const scanEnd = Math.min(range.to, range.from + SEED_SCAN_LIMIT);
     for (let pos = range.from; pos < scanEnd;) {
         const cp = getCodePointAt(text, pos);
         if (!cp)
             break;
-        if (isWord(cp)) {
+        if (isWord(cp) && cp !== "_") {
             pushUnique(pos);
             break;
         }
@@ -5283,13 +5406,13 @@ function collectSeedOffsets(text, range) {
     // 2. Midpoint inside range (reaches body of callouts, fenced blocks, multi-line containers, empty-word pairs)
     const mid = Math.floor((range.from + range.to) / 2);
     pushUnique(mid);
-    // 3. First word character near midpoint if midpoint landed on whitespace/punctuation
+    // 3. First non-underscore word character near midpoint if midpoint landed on whitespace/punctuation
     const midScanEnd = Math.min(range.to, mid + SEED_SCAN_LIMIT);
     for (let pos = mid; pos < midScanEnd;) {
         const cp = getCodePointAt(text, pos);
         if (!cp)
             break;
-        if (isWord(cp)) {
+        if (isWord(cp) && cp !== "_") {
             pushUnique(pos);
             break;
         }
@@ -5321,6 +5444,7 @@ function shrinkSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
         punctuation: false
     };
     const options = normalizeSelectionOptions(inputOptions);
+    const customPairs = baseRules.pairs ? parseCustomPairs(options.customPairs) : [];
     const context = sharedContext && sharedContext.text === text ? sharedContext : createDocumentContext(text);
     const candidates = [];
     const pushCandidate = (candidate) => {
@@ -5336,12 +5460,13 @@ function shrinkSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
             return;
         candidates.push(candidate);
     };
-    // 1. Peel trailing line break (e.g. Cmd+L line selection) or outer whitespace
+    // 1. Peel single trailing line break (e.g. Cmd+L line selection) unless multiple trailing
+    //    newlines are present (in which case outer whitespace / trimmed heading range peels cleanly).
     if (text[current.to - 1] === "\n") {
         const withoutNewlineEnd = current.to - 2 >= current.from && text[current.to - 2] === "\r"
             ? current.to - 2
             : current.to - 1;
-        if (withoutNewlineEnd > current.from) {
+        if (withoutNewlineEnd > current.from && text[withoutNewlineEnd - 1] !== "\n") {
             pushCandidate({ from: current.from, to: withoutNewlineEnd });
         }
     }
@@ -5349,8 +5474,25 @@ function shrinkSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     if (trimmed.from < trimmed.to && (trimmed.from > current.from || trimmed.to < current.to)) {
         pushCandidate(trimmed);
     }
-    // 2. Replay expandSelection from interior seeds to find the exact largest structural layer inside `current`
+    // 2. Direct matched-pair outer peeling in prose (handles underscore emphasis like `__bold__`,
+    //    `_italic_`, `___both___`, `__a b__`, and word-char custom pairs that `expandWord` treats as a single word).
     const seeds = collectSeedOffsets(text, current);
+    if (baseRules.pairs &&
+        current.to - current.from > 2 &&
+        !(baseRules.code && findContainingFenceContext(context, current))) {
+        const probeOffset = snapOffLowSurrogate(text, Math.floor((current.from + current.to) / 2), current.from);
+        const probeEnd = Math.min(current.to, probeOffset + Math.max(1, getCodePointAt(text, probeOffset).length));
+        const pairRanges = addSurroundingPairRanges(text, { from: probeOffset, to: probeEnd }, true, current, false, true, getDocumentInlineCodeSpans(context), getDocumentObsidianComments(context), customPairs);
+        const hasExactOuterPair = pairRanges.some((r) => r.from === current.from && r.to === current.to);
+        if (hasExactOuterPair) {
+            for (const r of pairRanges) {
+                if (r.from > current.from && r.to < current.to) {
+                    pushCandidate(r);
+                }
+            }
+        }
+    }
+    // 3. Replay expandSelection from interior seeds to find the exact largest structural layer inside `current`
     for (const seed of seeds) {
         let state = { anchor: seed, head: seed };
         let lastInside = null;
@@ -5383,8 +5525,18 @@ function shrinkSelection(text, selection, inputRules = DEFAULT_RULES, sharedCont
     }
     if (candidates.length === 0)
         return null;
-    // Pick the largest strictly-contained structural range
-    candidates.sort((left, right) => right.to - right.from - (left.to - left.from) || left.from - right.from);
+    // Pick the largest strictly-contained structural range, breaking length ties in favor of
+    // strictly interior ranges (e.g. `a b` over `__a` inside `__a b__`).
+    candidates.sort((left, right) => {
+        const lengthDiff = right.to - right.from - (left.to - left.from);
+        if (lengthDiff !== 0)
+            return lengthDiff;
+        const leftInterior = left.from > current.from && left.to < current.to ? 1 : 0;
+        const rightInterior = right.from > current.from && right.to < current.to ? 1 : 0;
+        if (rightInterior !== leftInterior)
+            return rightInterior - leftInterior;
+        return left.from - right.from;
+    });
     return candidates[0];
 }
 
@@ -5522,7 +5674,7 @@ function expandWithHistory(existing, adapter, rules, options = getDefaultSelecti
     return history;
 }
 function shrinkWithoutHistory(text, current, history, rules, options) {
-    if (!options.structuredShrink) {
+    if (!options.structuredShrink || !current.some((s) => Math.abs(s.head - s.anchor) > 1)) {
         return { next: collapseSelections(current), context: history.context };
     }
     const context = history.context && history.context.text === text
@@ -5826,10 +5978,11 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
                         desc: strings.settings.customPairsDescription,
                         aliases: strings.settings.aliases,
                         control: {
-                            type: "text",
+                            type: "textarea",
                             key: "customPairs",
                             defaultValue: optionDefaults.customPairs,
-                            placeholder: strings.settings.customPairsPlaceholder
+                            placeholder: strings.settings.customPairsPlaceholder,
+                            rows: 2
                         }
                     },
                     {
@@ -5943,8 +6096,8 @@ class QuickExpandSelectionSettingTab extends obsidian.PluginSettingTab {
         new obsidian.Setting(containerEl)
             .setName(strings.settings.customPairs)
             .setDesc(strings.settings.customPairsDescription)
-            .addText((text) => {
-            text
+            .addTextArea((textarea) => {
+            textarea
                 .setPlaceholder(strings.settings.customPairsPlaceholder)
                 .setValue(this.plugin.settings.customPairs ?? optionDefaults.customPairs)
                 .onChange(async (value) => {

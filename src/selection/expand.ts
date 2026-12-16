@@ -19,6 +19,7 @@ import {
   isInlineWhitespace,
   lineNumberAt,
   normalizeRange,
+  pushPairWithInner,
   rangeContains,
   sortRangesInnermostFirst
 } from "./utils";
@@ -29,7 +30,7 @@ import {
   expandWord,
   expandWordRun
 } from "./word";
-import { addCodePairRanges, findContainingFenceContext, isLineInsideFence } from "./code";
+import { addCodePairRanges, findContainingFenceContext, isLineInsideFence, scanCodePairs } from "./code";
 import {
   createDocumentContext,
   getFrontmatterExpansionInfo,
@@ -261,10 +262,37 @@ export function expandSelection(
         candidates.push(wordRun);
       }
     }
-    const codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
+    let codePairs: TextRange[];
     if (customPairs.length > 0) {
-      codePairs.push(...addCustomPairRanges(text, codeScope, current, customPairs));
+      const scan = scanCodePairs(text, current, codeScope, fenceContext.language, true);
+      const claimedCustomSpans: TextRange[] = [];
+      const customCodeRanges = addCustomPairRanges(
+        text,
+        codeScope,
+        current,
+        customPairs,
+        scan.skippedSpans,
+        claimedCustomSpans
+      );
+      const containingStringInner = scan.stringInnerScopes.find((inner) =>
+        rangeContains(inner, current)
+      );
+      if (containingStringInner) {
+        customCodeRanges.push(
+          ...addCustomPairRanges(text, containingStringInner, current, customPairs)
+        );
+      }
+      const isOffsetClaimed = (offset: number): boolean =>
+        claimedCustomSpans.some((span) => offset >= span.from && offset < span.to);
+      codePairs = [...scan.ranges, ...customCodeRanges];
+      for (const bp of scan.bracketPairs) {
+        if (!isOffsetClaimed(bp.openPos) && !isOffsetClaimed(bp.closePos)) {
+          pushPairWithInner(codePairs, bp.openPos, bp.openPos + 1, bp.closePos, bp.closePos + 1, current);
+        }
+      }
       sortRangesInnermostFirst(codePairs);
+    } else {
+      codePairs = addCodePairRanges(text, current, codeScope, fenceContext.language);
     }
     const codeLine = getCodeLineRange(text, current);
     const inlinePairs = codeLine
@@ -481,7 +509,9 @@ export function expandSelection(
               containingSpan,
               false,
               true,
-              [containingSpan]
+              [containingSpan],
+              undefined,
+              customPairs
             )
           );
         }
@@ -624,7 +654,9 @@ export function expandSelection(
               containingSpan,
               false,
               true,
-              [containingSpan]
+              [containingSpan],
+              undefined,
+              customPairs
             )
           );
         }

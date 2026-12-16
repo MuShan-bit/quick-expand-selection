@@ -4,6 +4,7 @@ import {
   getSelectionRange,
   normalizeSelectionOptions,
   normalizeSelectionRules,
+  parseCustomPairs,
   type DocumentContext,
   type SelectionOptions,
   type SelectionRules,
@@ -12,7 +13,13 @@ import {
 } from "./types";
 import { normalizeRange, rangeContains, trimOuterWhitespace } from "./utils";
 import { createDocumentContext } from "./document";
+import { findContainingFenceContext } from "./code";
 import { expandSelection } from "./expand";
+import {
+  addSurroundingPairRanges,
+  getDocumentInlineCodeSpans,
+  getDocumentObsidianComments
+} from "./pairs";
 import { getCodePointAt, isWord } from "./word";
 
 const MAX_REPLAY_STEPS = 32;
@@ -37,12 +44,12 @@ function collectSeedOffsets(text: string, range: TextRange): number[] {
     }
   };
 
-  // 1. First word character inside range (skips leading syntax markers like **, [[, -, >, |, {{)
+  // 1. First non-underscore word character inside range (skips leading syntax markers like **, __, [[, -, >, |, {{)
   const scanEnd = Math.min(range.to, range.from + SEED_SCAN_LIMIT);
   for (let pos = range.from; pos < scanEnd; ) {
     const cp = getCodePointAt(text, pos);
     if (!cp) break;
-    if (isWord(cp)) {
+    if (isWord(cp) && cp !== "_") {
       pushUnique(pos);
       break;
     }
@@ -53,12 +60,12 @@ function collectSeedOffsets(text: string, range: TextRange): number[] {
   const mid = Math.floor((range.from + range.to) / 2);
   pushUnique(mid);
 
-  // 3. First word character near midpoint if midpoint landed on whitespace/punctuation
+  // 3. First non-underscore word character near midpoint if midpoint landed on whitespace/punctuation
   const midScanEnd = Math.min(range.to, mid + SEED_SCAN_LIMIT);
   for (let pos = mid; pos < midScanEnd; ) {
     const cp = getCodePointAt(text, pos);
     if (!cp) break;
-    if (isWord(cp)) {
+    if (isWord(cp) && cp !== "_") {
       pushUnique(pos);
       break;
     }
@@ -98,6 +105,7 @@ export function shrinkSelection(
     punctuation: false
   };
   const options = normalizeSelectionOptions(inputOptions);
+  const customPairs = baseRules.pairs ? parseCustomPairs(options.customPairs) : [];
   const context =
     sharedContext && sharedContext.text === text ? sharedContext : createDocumentContext(text);
 
@@ -111,13 +119,14 @@ export function shrinkSelection(
     candidates.push(candidate);
   };
 
-  // 1. Peel trailing line break (e.g. Cmd+L line selection) or outer whitespace
+  // 1. Peel single trailing line break (e.g. Cmd+L line selection) unless multiple trailing
+  //    newlines are present (in which case outer whitespace / trimmed heading range peels cleanly).
   if (text[current.to - 1] === "\n") {
     const withoutNewlineEnd =
       current.to - 2 >= current.from && text[current.to - 2] === "\r"
         ? current.to - 2
         : current.to - 1;
-    if (withoutNewlineEnd > current.from) {
+    if (withoutNewlineEnd > current.from && text[withoutNewlineEnd - 1] !== "\n") {
       pushCandidate({ from: current.from, to: withoutNewlineEnd });
     }
   }
@@ -126,8 +135,44 @@ export function shrinkSelection(
     pushCandidate(trimmed);
   }
 
-  // 2. Replay expandSelection from interior seeds to find the exact largest structural layer inside `current`
+  // 2. Direct matched-pair outer peeling in prose (handles underscore emphasis like `__bold__`,
+  //    `_italic_`, `___both___`, `__a b__`, and word-char custom pairs that `expandWord` treats as a single word).
   const seeds = collectSeedOffsets(text, current);
+  if (
+    baseRules.pairs &&
+    current.to - current.from > 2 &&
+    !(baseRules.code && findContainingFenceContext(context, current))
+  ) {
+    const probeOffset = snapOffLowSurrogate(
+      text,
+      Math.floor((current.from + current.to) / 2),
+      current.from
+    );
+    const probeEnd = Math.min(current.to, probeOffset + Math.max(1, getCodePointAt(text, probeOffset).length));
+    const pairRanges = addSurroundingPairRanges(
+      text,
+      { from: probeOffset, to: probeEnd },
+      true,
+      current,
+      false,
+      true,
+      getDocumentInlineCodeSpans(context),
+      getDocumentObsidianComments(context),
+      customPairs
+    );
+    const hasExactOuterPair = pairRanges.some(
+      (r) => r.from === current.from && r.to === current.to
+    );
+    if (hasExactOuterPair) {
+      for (const r of pairRanges) {
+        if (r.from > current.from && r.to < current.to) {
+          pushCandidate(r);
+        }
+      }
+    }
+  }
+
+  // 3. Replay expandSelection from interior seeds to find the exact largest structural layer inside `current`
   for (const seed of seeds) {
     let state: SelectionState = { anchor: seed, head: seed };
     let lastInside: TextRange | null = null;
@@ -163,9 +208,15 @@ export function shrinkSelection(
 
   if (candidates.length === 0) return null;
 
-  // Pick the largest strictly-contained structural range
-  candidates.sort(
-    (left, right) => right.to - right.from - (left.to - left.from) || left.from - right.from
-  );
+  // Pick the largest strictly-contained structural range, breaking length ties in favor of
+  // strictly interior ranges (e.g. `a b` over `__a` inside `__a b__`).
+  candidates.sort((left, right) => {
+    const lengthDiff = right.to - right.from - (left.to - left.from);
+    if (lengthDiff !== 0) return lengthDiff;
+    const leftInterior = left.from > current.from && left.to < current.to ? 1 : 0;
+    const rightInterior = right.from > current.from && right.to < current.to ? 1 : 0;
+    if (rightInterior !== leftInterior) return rightInterior - leftInterior;
+    return left.from - right.from;
+  });
   return candidates[0];
 }

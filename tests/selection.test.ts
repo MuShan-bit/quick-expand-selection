@@ -4032,23 +4032,66 @@ test("supports heading trailing blank-line strategies (include, exclude, two-sta
   const fullIdx = twoStageSteps.indexOf(fullSection);
   assert.ok(trimmedIdx !== -1 && fullIdx !== -1 && trimmedIdx < fullIdx);
 
-  // Nested headings in two-stage mode
-  const nestedDoc = "# Parent\n\n## Child\n\nChild body.\n\n# Sibling";
+  // Nested headings in two-stage mode:
+  // 1. When Parent has a second child, Parent itself expands two-stage (trimmed -> full)
+  const nestedTwoStageDoc = [
+    "# Parent",
+    "",
+    "## Child 1",
+    "",
+    "Child 1 body.",
+    "",
+    "## Child 2",
+    "",
+    "Child 2 body.",
+    "",
+    "",
+    "# Sibling"
+  ].join("\n");
   const nestedSteps: string[] = [];
-  let nestedState: SelectionState = { anchor: nestedDoc.indexOf("body"), head: nestedDoc.indexOf("body") };
-  for (let i = 0; i < 12; i += 1) {
-    const next = expandSelection(nestedDoc, nestedState, allRules, undefined, {
+  let nestedState: SelectionState = {
+    anchor: nestedTwoStageDoc.indexOf("Child 1 body"),
+    head: nestedTwoStageDoc.indexOf("Child 1 body")
+  };
+  for (let i = 0; i < 14; i += 1) {
+    const next = expandSelection(nestedTwoStageDoc, nestedState, allRules, undefined, {
       headingTrailingBlankLines: "two-stage"
     });
     if (next.from === nestedState.anchor && next.to === nestedState.head) break;
-    nestedSteps.push(selected(nestedDoc, next));
+    nestedSteps.push(selected(nestedTwoStageDoc, next));
     nestedState = { anchor: next.from, head: next.to };
   }
-  assert.ok(nestedSteps.indexOf("## Child\n\nChild body.") < nestedSteps.indexOf("## Child\n\nChild body.\n"));
-  assert.ok(
-    nestedSteps.indexOf("# Parent\n\n## Child\n\nChild body.") <
-      nestedSteps.indexOf("# Parent\n\n## Child\n\nChild body.\n")
+  const child1TrimmedIdx = nestedSteps.indexOf("## Child 1\n\nChild 1 body.");
+  const child1FullIdx = nestedSteps.indexOf("## Child 1\n\nChild 1 body.\n");
+  const parentTrimmedIdx = nestedSteps.indexOf(
+    "# Parent\n\n## Child 1\n\nChild 1 body.\n\n## Child 2\n\nChild 2 body."
   );
+  const parentFullIdx = nestedSteps.indexOf(
+    "# Parent\n\n## Child 1\n\nChild 1 body.\n\n## Child 2\n\nChild 2 body.\n\n"
+  );
+  assert.ok(child1TrimmedIdx !== -1 && child1FullIdx !== -1 && child1TrimmedIdx < child1FullIdx);
+  assert.ok(parentTrimmedIdx !== -1 && parentFullIdx !== -1 && parentTrimmedIdx < parentFullIdx);
+
+  // 2. When Child is the last child sharing trailing blank lines with Parent, expansion stays monotonic
+  const sharedBlankDoc = "# Parent\n\n## Child\n\nChild body.\n\n# Sibling";
+  const sharedSteps: string[] = [];
+  let sharedState: SelectionState = {
+    anchor: sharedBlankDoc.indexOf("body"),
+    head: sharedBlankDoc.indexOf("body")
+  };
+  for (let i = 0; i < 12; i += 1) {
+    const next = expandSelection(sharedBlankDoc, sharedState, allRules, undefined, {
+      headingTrailingBlankLines: "two-stage"
+    });
+    if (next.from === sharedState.anchor && next.to === sharedState.head) break;
+    sharedSteps.push(selected(sharedBlankDoc, next));
+    sharedState = { anchor: next.from, head: next.to };
+  }
+  const sharedChildTrimmed = sharedSteps.indexOf("## Child\n\nChild body.");
+  const sharedChildFull = sharedSteps.indexOf("## Child\n\nChild body.\n");
+  const sharedParentFull = sharedSteps.indexOf("# Parent\n\n## Child\n\nChild body.\n");
+  assert.ok(sharedChildTrimmed !== -1 && sharedChildFull !== -1 && sharedChildTrimmed < sharedChildFull);
+  assert.ok(sharedParentFull !== -1 && sharedChildFull < sharedParentFull);
 });
 
 test("supports custom paired delimiters in prose, nested expressions, and fenced code blocks", () => {
@@ -4104,11 +4147,57 @@ test("supports custom paired delimiters in prose, nested expressions, and fenced
   assert.ok(nestedSteps.includes("outer {{inner}}"));
   assert.ok(nestedSteps.includes("{{outer {{inner}}}}"));
 
-  // Templater `<%...%>` and Dataview symmetric `::...::` and HTML `<...>`
+  // Templater `<%...%>` and Dataview symmetric `::...::` and HTML `<...>` without broken half-delimiters
   const templateDoc = "Run <% tp.date.now() %> and ::inline note:: and <span class='x'>ok</span>.";
   const tpSteps = expandWithOpts(templateDoc, templateDoc.indexOf("date"));
   assert.ok(tpSteps.includes(" tp.date.now() "));
   assert.ok(tpSteps.includes("<% tp.date.now() %>"));
+  assert.ok(!tpSteps.includes("% tp.date.now() %"));
+
+  // Overlapping custom pairs (`<...>` + `<!--...-->` + `<<...>>`) do not emit broken inner fragments
+  const overlapComment = "Before <!-- comment text --> after";
+  const commentSteps = expandWithOpts(overlapComment, overlapComment.indexOf("comment"), {
+    customPairs: "<...>, <!--...-->"
+  });
+  assert.ok(commentSteps.includes(" comment text "));
+  assert.ok(commentSteps.includes("<!-- comment text -->"));
+  assert.ok(!commentSteps.includes("!-- comment text --"));
+
+  const overlapAngles = "Value <<inner>> here";
+  const angleSteps = expandWithOpts(overlapAngles, overlapAngles.indexOf("inner"), {
+    customPairs: "<...>, <<...>>"
+  });
+  assert.ok(angleSteps.includes("<<inner>>"));
+  assert.ok(!angleSteps.includes("<inner>"));
+
+  // Escaped opener `\{{foo}}` keeps valid `{foo}` and triple-brace `{{{foo}}}` stays balanced
+  const escapedCustom = "Test \\{{foo}} end";
+  const escapedSteps = expandWithOpts(escapedCustom, escapedCustom.indexOf("foo"), {
+    customPairs: "{{...}}"
+  });
+  assert.ok(escapedSteps.includes("{foo}"));
+
+  const tripleBraces = "Test {{{foo}}} end";
+  assert.deepEqual(
+    expandWithOpts(tripleBraces, tripleBraces.indexOf("foo"), { customPairs: "{{...}}" }).slice(0, 3),
+    ["foo", "{{foo}}", "{{{foo}}}"]
+  );
+
+  // Skipped-span boundary isolation: `<%` cannot steal `%` from `%% comment %%`
+  const commentBleed = "a <%% comment %% foo %> b";
+  const bleedSteps = expandWithOpts(commentBleed, commentBleed.indexOf("foo"), {
+    customPairs: "<%...%>"
+  });
+  assert.ok(!bleedSteps.includes("% comment %% foo "));
+  assert.ok(!bleedSteps.includes("<%% comment %% foo %>"));
+
+  // Asymmetric pair where `close.startsWith(open)` (e.g. `a...ab`, `|...|>`)
+  const prefixClose = "Hello | foo |> end";
+  const prefixCloseSteps = expandWithOpts(prefixClose, prefixClose.indexOf("foo"), {
+    customPairs: "|...|>"
+  });
+  assert.ok(prefixCloseSteps.includes(" foo "));
+  assert.ok(prefixCloseSteps.includes("| foo |>"));
 
   const dvSteps = expandWithOpts(templateDoc, templateDoc.indexOf("inline"));
   assert.ok(dvSteps.includes("inline note"));
@@ -4134,11 +4223,33 @@ test("supports custom paired delimiters in prose, nested expressions, and fenced
   );
   assert.notEqual(selected(mustacheDoc, noPairsResult), "user name");
 
-  // Works inside fenced code blocks too
+  // Works inside fenced code blocks without half-braces AND respects code comments/strings
   const fencedTemplate = "```jinja\nHello {{ title }}\n```";
   const fencedSteps = expandWithOpts(fencedTemplate, fencedTemplate.indexOf("title"));
   assert.ok(fencedSteps.includes(" title "));
   assert.ok(fencedSteps.includes("{{ title }}"));
+  assert.ok(!fencedSteps.includes("{ title }"));
+
+  const fencedCommentCustom = "```ts\n// note :: here\nconst x = ::real value::;\n```";
+  const fencedCommentSteps = expandWithOpts(fencedCommentCustom, fencedCommentCustom.indexOf("real"), {
+    customPairs: "::...::"
+  });
+  assert.ok(fencedCommentSteps.includes("real value"));
+  assert.ok(fencedCommentSteps.includes("::real value::"));
+
+  const fencedStringCustom = '```ts\nconst x = <%\n  const s = "%>";\n  real value\n%>;\n```';
+  const fencedStringSteps = expandWithOpts(fencedStringCustom, fencedStringCustom.indexOf("real"), {
+    customPairs: "<%...%>"
+  });
+  assert.ok(fencedStringSteps.includes('<%\n  const s = "%>";\n  real value\n%>'));
+
+  // Lazy multiline inline code inside list/blockquote still applies customPairs
+  const listInlineCode = "- item `{{foo\nbar}}` end";
+  const listInlineSteps = expandWithOpts(listInlineCode, listInlineCode.indexOf("foo"), {
+    customPairs: "{{...}}"
+  });
+  assert.ok(listInlineSteps.includes("{{foo\nbar}}"));
+  assert.ok(!listInlineSteps.includes("{foo\nbar}"));
 });
 
 test("shrinkSelection peels structural layers inward without history and returns null at innermost token", () => {
@@ -4184,4 +4295,32 @@ test("shrinkSelection peels structural layers inward without history and returns
     customPairs: "{{...}}"
   });
   assert.equal(selected(customDoc, c1!), "user name");
+
+  // Underscore Markdown emphasis peels cleanly (`__bold__`, `_italic_`, `___both___`, `__a b__`, `_a b_`)
+  for (const [doc, target, expected] of [
+    ["Prefix __bold__ suffix", "__bold__", "bold"],
+    ["Prefix _italic_ suffix", "_italic_", "italic"],
+    ["Prefix ___both___ suffix", "___both___", "both"],
+    ["Prefix __a b__ suffix", "__a b__", "a b"],
+    ["Prefix _a b_ suffix", "_a b_", "a b"]
+  ] as const) {
+    const shrunk = shrinkSelection(doc, at(doc, target), allRules);
+    assert.ok(shrunk, `expected shrinkSelection to peel ${target}`);
+    assert.equal(selected(doc, shrunk), expected);
+  }
+
+  // Python dunder inside fenced code block is NOT peeled as Markdown bold when subword is off
+  const pyCode = "```python\ndef __init__(self):\n    pass\n```";
+  assert.equal(shrinkSelection(pyCode, at(pyCode, "__init__"), allRules), null);
+
+  // Multiple trailing blank lines peel cleanly to trimmed content instead of one \n at a time
+  const headingBlanks = "# Section One\n\nParagraph body.\n\n\n# Section Two\n\nNext.";
+  const hbShrunk = shrinkSelection(
+    headingBlanks,
+    at(headingBlanks, "# Section One\n\nParagraph body.\n\n"),
+    allRules,
+    undefined,
+    { headingTrailingBlankLines: "two-stage" }
+  );
+  assert.equal(selected(headingBlanks, hbShrunk!), "# Section One\n\nParagraph body.");
 });

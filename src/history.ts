@@ -140,7 +140,7 @@ function shrinkWithoutHistory(
   rules: SelectionRules,
   options: SelectionOptions
 ): { next: SelectionState[]; context?: DocumentContext } {
-  if (!options.structuredShrink) {
+  if (!options.structuredShrink || !current.some((s) => Math.abs(s.head - s.anchor) > 1)) {
     return { next: collapseSelections(current), context: history.context };
   }
 
