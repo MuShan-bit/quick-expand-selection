@@ -63,10 +63,9 @@ jobs:
           subject-path: |
             main.js
             manifest.json
-            versions.json
 
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" main.js manifest.json versions.json --clobber
+        run: gh release upload "$RELEASE_TAG" main.js manifest.json --clobber
