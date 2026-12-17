@@ -133,7 +133,7 @@ function parseTableRowCells(
 function parseTableStructure(context: DocumentContext): TableStructure {
   const { text, lines, fences, frontmatter } = context;
   const tables: TableBlockNode[] = [];
-  const lineToRow: Array<TableRowNode | null> = new Array(lines.length).fill(null);
+  const lineToRow: Array<TableRowNode | null> = new Array<TableRowNode | null>(lines.length).fill(null);
 
   if (!text.includes("|")) {
     return { tables, lineToRow };

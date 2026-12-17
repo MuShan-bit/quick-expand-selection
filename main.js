@@ -2138,7 +2138,7 @@ function findHeadingIndexAtOrBefore(headings, lineIndex) {
     return result;
 }
 
-const LIST_MARKER = /^([ \t]*)(?:([-+*])|\d+([.)]))[ \t]+(?:\[[^\[\]\r\n]\][ \t]+)?/u;
+const LIST_MARKER = /^([ \t]*)(?:([-+*])|\d+([.)]))[ \t]+(?:\[[^[\]\r\n]\][ \t]+)?/u;
 const THEMATIC_BREAK_LINE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})\r?$/u;
 const TAB_STOP = 4;
 function getVisualIndentWidth(whitespace) {

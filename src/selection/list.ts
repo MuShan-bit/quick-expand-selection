@@ -19,7 +19,7 @@ import { isLineInsideFence } from "./code";
 import { isLineInsideFrontmatter } from "./document";
 import { headingLevelAt } from "./heading";
 
-export const LIST_MARKER = /^([ \t]*)(?:([-+*])|\d+([.)]))[ \t]+(?:\[[^\[\]\r\n]\][ \t]+)?/u;
+export const LIST_MARKER = /^([ \t]*)(?:([-+*])|\d+([.)]))[ \t]+(?:\[[^[\]\r\n]\][ \t]+)?/u;
 export const THEMATIC_BREAK_LINE = /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})\r?$/u;
 const TAB_STOP = 4;
 
@@ -59,7 +59,7 @@ function parseListStructure(context: DocumentContext): ListStructure {
   const { lines, fences, frontmatter } = context;
   const items: ListItemNode[] = [];
   const blocks: ListBlockNode[] = [];
-  const lineToItemIndex: Array<number | null> = new Array(lines.length).fill(null);
+  const lineToItemIndex: Array<number | null> = new Array<number | null>(lines.length).fill(null);
   const stack: Array<{ blockIndex: number; itemIndex: number }> = [];
 
   const extendAncestors = (lineIndex: number): void => {
