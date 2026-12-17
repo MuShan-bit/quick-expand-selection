@@ -375,7 +375,7 @@ function findSubwordRangeInGraphemes(
   const count = toIndex - fromIndex + 1;
   if (count <= 1) return null;
 
-  const kinds: SubwordKind[] = new Array(count);
+  const kinds: SubwordKind[] = new Array<SubwordKind>(count);
   for (let i = 0; i < count; i += 1) {
     kinds[i] = classifySubwordGrapheme(graphemes[fromIndex + i].segment);
   }

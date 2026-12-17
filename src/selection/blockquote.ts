@@ -34,7 +34,7 @@ export function parseBlockquoteLinePrefix(lineText: string): {
 function parseBlockquoteStructure(context: DocumentContext): BlockquoteStructure {
   const { lines, fences, frontmatter } = context;
   const blocks: BlockquoteBlockNode[] = [];
-  const lineInfos: Array<BlockquoteLineInfo | null> = new Array(lines.length).fill(null);
+  const lineInfos: Array<BlockquoteLineInfo | null> = new Array<BlockquoteLineInfo | null>(lines.length).fill(null);
   const stack: number[] = [];
 
   for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
